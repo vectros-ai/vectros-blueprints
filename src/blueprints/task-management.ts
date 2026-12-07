@@ -103,8 +103,8 @@ const taskManagement: Blueprint = {
         // it top-level on the RecordRequest.
       ],
       // Two lookup shapes, chosen deliberately because the equality-vs-range choice
-      // per field is MIGRATION-LOCKED once the schema is live (you cannot flip a
-      // field slot↔range later, even by removing and re-adding it):
+      // per field is MIGRATION-LOCKED from the lookup's first save, records or not
+      // (you cannot flip a field slot↔range later, even by removing and re-adding it):
       //   • `project` — EQUALITY (a grouping key, not ordered): enumerate one
       //     project's tasks directly, no search. Each equality lookup uses 1 of the
       //     schema's 7 fast index slots.

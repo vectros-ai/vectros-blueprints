@@ -461,8 +461,10 @@ const BlueprintLookupFieldSchema = z.union([
       rangeEnabled: z.boolean().optional(),
       // Sort key for the exact-match index: 'createdAt' (default), 'lastUpdated',
       // or a declared field on this schema. Locked at create. Valid on a
-      // composite lookup too — it orders WITHIN a group when a query supplies
-      // fewer values than the lookup declares, not across the whole result.
+      // composite lookup too — it orders records WITHIN the innermost group when a
+      // query supplies fewer values than the lookup declares; the groups come per
+      // unspecified field, in declaration order, absent first, then by the value's
+      // URL-encoded text (numbers and dates included, so `10` before `9`).
       // Printed by the CLI's lint findings, so held to the displayed-text rule like the other names here.
       sortBy: safeDisplayString(z.string().min(1)).optional(),
       // Opt a field past the fixed fast-index budget into a higher-cost
@@ -1052,6 +1054,12 @@ const BlueprintSchemaSchema = z
     // LOW_LATENCY (always inline) or LARGE_PAYLOAD (always out of line, which lifts the 400 KB item limit). Sent only when
     // declared; a later apply that leaves it out keeps the stored value.
     storageProfile: z.enum(['STANDARD', 'LOW_LATENCY', 'LARGE_PAYLOAD']).optional(),
+    // How many days a replaced or deleted copy of this type's stored objects (payloads, document text, uploaded files and their
+    // extracted text) is kept for recovery: 0 (no recovery copy: removed by the next lifecycle run, usually within a day or two), 35 (the default), 90, 180 or 365. Sent only when declared; a later apply
+    // that leaves it out keeps the stored value. Omitted, the type inherits its app context's setting, then the account's.
+    // A value SHORTER than the type's current one (or than what a new type would inherit) can be set only by the account owner:
+    // the apply fails on that schema with errorCode RECOVERY_WINDOW_OWNER_ONLY, and the owner sets it in the developer portal.
+    recoveryWindowDays: z.union([z.literal(0), z.literal(35), z.literal(90), z.literal(180), z.literal(365)]).optional(),
     fields: z.array(BlueprintFieldDefSchema).default([]),
     lookupFields: z.array(BlueprintLookupFieldSchema).max(10).optional(),
     // Which typed surfaces may bind this schema. REQUIRED + non-empty on
@@ -4270,9 +4278,9 @@ export const BlueprintSchema = z
     /**
      * Settings of the app context itself. On a create every declared setting is sent. On a re-apply the ordinary ones
      * (description, readAccessLogDefault, meteringAxis, principalBurstLimit, principalUsageCap) are reconciled to the declared
-     * values, and a key left out keeps the stored value. allowSelfErasure and selfErasureGraceDays are applied on a create
-     * only: changing them on an existing context needs the account owner's own credential, so a re-apply reports a declared
-     * value that differs from the live one instead of changing it.
+     * values, and a key left out keeps the stored value. allowSelfErasure and selfErasureGraceDays are reconciled the same way,
+     * under the bootstrap phase's credential, which holds the provisioning capability they need (platform 0.52.0 or later; an
+     * older platform refuses it on an existing context, and the apply reports the difference instead).
      */
     appContext: z
       .object({
@@ -4287,6 +4295,11 @@ export const BlueprintSchema = z
         principalUsageCap: z.number().int().min(1).max(2147483647).optional(),
         allowSelfErasure: z.boolean().optional(),
         selfErasureGraceDays: z.number().int().min(0).max(30).optional(),
+        // How many days a replaced or deleted copy of the context's stored objects is kept for recovery (0, 35, 90, 180 or 365),
+        // unless a schema sets its own. Reconciled like the ordinary settings. A shorter value than the context's current one (or
+        // than the account's, on a new context) can be set only by the account owner: the apply fails with errorCode
+        // RECOVERY_WINDOW_OWNER_ONLY, and the owner sets it in the developer portal.
+        recoveryWindowDays: z.union([z.literal(0), z.literal(35), z.literal(90), z.literal(180), z.literal(365)]).optional(),
       })
       .strict()
       .optional(),
@@ -4342,12 +4355,11 @@ export const BlueprintSchema = z
      * the user, projecting it exposes it on a profile in this context. Declaring a name here that no
      * issuer captures is not an error — it simply never fills.
      *
-     * <p><b>Fills once, then freezes.</b> A profile's projection is written the first time a sign-in
-     * for that principal can supply a value — usually at profile creation, but for an INVITED member
-     * not until they actually accept and sign in, since there is nothing to project before that.
-     * Once filled it never updates again, even if this declaration or the underlying identity data
-     * changes later. So editing this list affects only profiles that have not been filled yet; it is
-     * not a backfill, and re-applying a blueprint does not re-project existing profiles.
+     * <p><b>Kept in step at each sign-in (platform 0.52.0 or later).</b> Each time a member signs in to
+     * this app context, their projection is brought in line with this list and the claims the provider asserts:
+     * a changed value is updated, a newly declared name is added, and a name removed from the list, or
+     * no longer asserted, is removed. A projection changes at its member's next sign-in here, not before;
+     * one whose member never signs in here keeps its values; an INVITED member has none until they accept and sign in.
      *
      * <p><b>Authority.</b> Setting this needs the platform provisioning capability — the same
      * authority the bootstrap credential already uses to register issuers and declare namespaces.
@@ -4356,15 +4368,13 @@ export const BlueprintSchema = z
      * own token, never on the per-context wildcard the in-context load runs under.
      *
      * <p>Omit to leave the context's existing declaration unchanged; declare an empty list to
-     * disable future projection. Capped at 20 entries, each a non-blank name of at most 64
+     * project nothing. Capped at 20 entries, each a non-blank name of at most 64
      * characters, duplicates rejected — the same bounds `capturedClaims` carries.
      *
-     * <p><b>Applies only when this blueprint CREATES the app context.</b> The condition is the
-     * context being created, not the apply being the first one: creating the context separately
-     * beforehand means even the first apply does not set it. Re-applying against a context that
-     * already exists does not change it, in either direction. Edit the declaration on an existing context through the platform API instead. (A
-     * tool applying this blueprint could in principle reconcile it, but doing so also overwrites the
-     * context's name and needs a broader scope — see `@vectros-ai/cli`'s own notes.)
+     * <p>Sent when the apply creates the app context; on a re-apply against an existing context it is
+     * updated to the declared list when it differs, under the bootstrap phase's credential (platform
+     * 0.52.0 or later; an older platform refuses it, and the apply reports the difference instead). Each
+     * sign-in to this app context then brings that member's projection in line with the list.
      */
     identityProjectionClaims: z
       .array(

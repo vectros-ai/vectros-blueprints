@@ -3,6 +3,28 @@
 All notable changes to `@vectros-ai/blueprints` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## 0.24.0 — 2026-12-06
+
+### Added
+
+- **`recoveryWindowDays` on a schema and on `appContext`**: how many days a replaced or deleted copy of the type's (or the app
+  context's) stored objects is kept for recovery: `0` (no recovery copy: removed by the next lifecycle run, usually within a day or two), `35`, `90`, `180` or `365` (platform 0.52.0 or later). Sent only
+  when declared; a later apply that leaves it out keeps the stored value. A value shorter than the current one (or, for a new schema
+  or context, than the one it would inherit) can be set only by the account owner: the apply fails on that item, and the owner sets
+  the value in the developer portal.
+
+### Changed
+
+- **`identityProjectionClaims`, and `appContext`'s `allowSelfErasure` and `selfErasureGraceDays`, apply on every apply.** A CLI that
+  applies the blueprint to an existing app context (`@vectros-ai/cli` 0.30.0, platform 0.52.0 or later) updates them to the declared
+  values; they used to be set only when the apply created the context. The documentation says so, and says that a member's projection
+  follows each sign-in (platform 0.52.0 or later) rather than being filled once. A value changed outside the blueprint is set back to
+  the declared one, so declare such a change before applying. The schema is unchanged.
+- **The README says that every namespace a blueprint writes values in must be registered** (platform 0.52.0 or later),
+  `org` and `client` included: declare it under `namespaces`. It also says what account deletion removes, and describes
+  lookup ordering, the 7-slot budget and a composite lookup queried with fewer values than it declares as the platform applies
+  them. The schema is unchanged.
+
 ## 0.23.0 — 2026-11-25
 
 ### Added

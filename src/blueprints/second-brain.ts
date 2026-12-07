@@ -87,8 +87,8 @@ const secondBrain: Blueprint = {
         // value a `reference` resolves against) — not a payload field; the loader sends
         // it top-level on the RecordRequest.
       ],
-      // Lookup shapes are MIGRATION-LOCKED once the schema is live (a field cannot
-      // flip equality↔range later), so each is chosen on purpose:
+      // Lookup shapes are MIGRATION-LOCKED from the lookup's first save, records or
+      // not (a field cannot flip equality↔range later), so each is chosen on purpose:
       //   • `source` — EQUALITY, sorted by `lastUpdated`: enumerate notes from one
       //     source, most-recently-touched first. A platform timestamp is the natural
       //     choice for "most recently touched" and is always present, so every note

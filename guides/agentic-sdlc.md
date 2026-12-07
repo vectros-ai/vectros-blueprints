@@ -226,8 +226,11 @@ also want an exact term/id hit.
 > the schema itself declared that way, so `candidate`'s separate `disposition` and `sessionId`
 > lookups do not combine on demand. And **you may pass fewer values than the lookup declares**,
 > matching a leading run of its fields — but the fields you leave out then take part in the
-> ordering, so results come back grouped by them rather than as one sequence, and `order`
-> sorts *within* a group. Pass every value when you need a single ordered run.
+> ordering, so results come back grouped by them rather than as one sequence: for each left-out
+> field, records with no value for it first, then one group per value (compared as text,
+> so `10` before `9`), and the lookup's sort order inside the innermost group (`order=desc`
+> reverses the whole result, groups included). Pass every
+> value when you need a single ordered run.
 >
 > Either way a lookup is an exact index, not a query language: when you want ad-hoc
 > multi-field filtering over a searchable type, `hybrid_search`'s `filters` is the tool.

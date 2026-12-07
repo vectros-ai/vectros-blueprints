@@ -86,14 +86,11 @@ const tm = getBlueprint('task-management');    // a bundled Blueprint, or undefi
 const mine = parseBlueprintJson(jsonText);     // parse + validate untrusted JSON (throws on bad shape)
 ```
 
-`parseBlueprintJson` takes a JSON **string**; `parseBlueprint` validates an
-already-parsed object. Both throw `BlueprintValidationError` on a bad shape.
-
 ## Exports
 
 - `Blueprint` + field/schema/seed types — the format.
 - `parseBlueprint(input)` / `parseBlueprintJson(json)` — structural (zod)
-  validation; throws `BlueprintValidationError` on a malformed shape.
+  validation of an already-parsed object / a JSON string; throws `BlueprintValidationError` on a malformed shape.
 - `BLUEPRINT_FORMAT_VERSION` / `assertSupportedFormatVersion(input)` — the newest blueprint `formatVersion` this
   package reads (`2`), and the check that refuses a newer one with an upgrade message; `parseBlueprint` runs it first.
 - `resolveBlueprintInputs(raw, supplied?)` / `InputsDeclSchema` / `BlueprintInputError` / `deriveSuffix(contextId)` —
@@ -110,17 +107,15 @@ already-parsed object. Both throw `BlueprintValidationError` on a bad shape.
   single file; `parseBlueprint` itself still refuses `include` and `stacks`.
 - `resolveBlueprintIdentities(...)` / `collectIdentityReferences(value)` / `BlueprintIdentityError` — resolve the
   `${{ identities.<name> }}` references of a blueprint's `identities:` block to concrete principal ids.
-- `contextNameOf(blueprint)` — the app-context display name. Falls back to
-  `MCP — <name>` when the blueprint omits `contextName`.
-- `companyNameOf(blueprint)` — the deploying organization's own display name, distinct from
-  `contextNameOf`: `contextName` is the blueprint author's fixed identity for the app (the same
-  for every deployer), `companyName` is meant to vary per install (typically templated from a
-  deployer-supplied `${{ inputs.x }}` value). Used for branding on platform-sent correspondence
-  (e.g. invite emails) alongside `contextName`, not as a replacement for it. Unlike
-  `contextNameOf`, has no forced default — returns `undefined` when the blueprint omits it.
-- `isRestrictedToDomainName(value)` — whether a string is a lowercase ASCII DNS name of the shape an
-  issuer's `restrictedToDomain` accepts, for a tool that takes the same value from somewhere else
-  (for example a command-line flag) and should not carry its own copy of the grammar.
+- `contextNameOf(blueprint)` — the app-context display name; `MCP — <name>` when `contextName` is
+  omitted.
+- `companyNameOf(blueprint)` — the deploying organization's display name, or `undefined` when
+  omitted. Unlike `contextName` (the author's fixed name for the app), `companyName` varies per
+  install (typically from an `${{ inputs.x }}` value) and brands platform-sent correspondence such
+  as invite emails, alongside `contextName`.
+- `isRestrictedToDomainName(value)` — whether a string is a valid issuer `restrictedToDomain` (a
+  lowercase ASCII DNS name), for a tool that takes the value from elsewhere, such as a command-line
+  flag.
 - `BUNDLED_BLUEPRINTS` / `BLUEPRINT_NAMES` / `getBlueprint(name)` — the
   curated library: `task-management` (the minimal authoring exemplar),
   `agentic-sdlc` (a whole-SDLC system of
@@ -136,11 +131,6 @@ already-parsed object. Both throw `BlueprintValidationError` on a bad shape.
   `second-brain`, and `clinical-intake` (the PHI/sensitive-field exemplar).
 
 ## The format, element by element
-
-This is the format *contract* reference: one subsection per element in the
-table above. For the authoring *workflow*
-(`init` → `validate` → `plan` → `bootstrap`), see
-[`@vectros-ai/cli`'s AUTHORING.md](https://www.npmjs.com/package/@vectros-ai/cli).
 
 ### `schemas`
 
@@ -158,8 +148,7 @@ warn about a field with one of these names.
 A schema's `fields[]` carry, beyond the basics (`fieldId`, `fieldType`,
 `required`, `searchable`, `filterable`, `enumValues`, `description`):
 
-- **`validation`** — server-enforced rules mirroring the platform
-  `ValidationRules`: `minLength` / `maxLength` / `min` / `max` / `pattern` /
+- **`validation`** — server-enforced rules: `minLength` / `maxLength` / `min` / `max` / `pattern` /
   `email` / `url` / `phone` / `step` / `multipleOf` / `minItems` / `maxItems` /
   `required`. Strict — an unknown rule key is an authoring error.
 - **`renderHints`** — `label` / `widget` (`text|textarea|select|date|checkbox`) /
@@ -179,39 +168,42 @@ A schema's `fields[]` carry, beyond the basics (`fieldId`, `fieldType`,
 
 A schema additionally accepts:
 
-- **`expectedScopeDims`** — advisory only: the ownership dimensions (bare namespace names, or
-  `userId` for the principal) a schema author expects every role's `dataScope` clause to cover for
-  this type. The CLI's blueprint lint warns when a role clause grants `r`/`u`/`d` on this type but
-  its `dataScope` names only *some* of these dims — the easiest way to leave a dimension
-  unintentionally unconstrained, since reads (unlike creates) never require full-dimension
-  `dataScope` coverage. It helps you notice that read/write asymmetry; it doesn't change it — the
-  asymmetry itself is deliberate platform behavior. Does not affect enforcement at runtime.
+- **`expectedScopeDims`** — advisory: the ownership dimensions (bare namespace names, or `userId`)
+  every role's `dataScope` clause should cover for this type. The CLI lint warns when a clause
+  grants `r`/`u`/`d` on the type but its `dataScope` names only some of them, since reads, unlike
+  creates, never require full-dimension coverage (deliberate platform behavior). No runtime
+  effect.
 - **`lookupFields`** — each entry is a bare field name (`"status"`), an object
   `{ fieldName, unique?, rangeEnabled?, sortBy?, allowOverflow? }` (one field),
   or an object `{ fieldNames, sortBy?, allowOverflow? }` (a **composite**: 2-3
   fields matched together at once — see below). The index shape is
-  **migration-locked** — you cannot change it once the schema is live, even by
-  removing and re-adding the field(s) — so choose deliberately:
+  **migration-locked** — from the lookup's first save, whether or not the type has
+  records, you cannot change it, even by removing and re-adding the field(s) — so
+  choose deliberately:
   - `unique` enforces a uniqueness constraint. Single-field lookups only.
   - **equality (default) vs. `rangeEnabled`** — equality for ids/foreign keys/
     status enums/categories; `rangeEnabled` (ordered `from`/`to`/`prefix`, billed
     at the range rate) for values you query as an order (**dates, sequences,
     scores, versions**). Order follows the declared `fieldType`: `number` fields order
-    numerically, `date` and `instant` fields chronologically, while a string-typed field orders
-    lexically (`1.10` before `1.9`) and an ordinal enum (`low…urgent`) alphabetically —
-    leave those as equality. Single-field lookups only — a composite is an exact-match
+    numerically, `date` and `instant` fields chronologically, while strings are compared after
+    URL encoding, so letters, digits and `. - * _` sort in plain byte order (`1.10` before
+    `1.9`), a space sorts as `+`, and any other character (punctuation, accented and other
+    non-ASCII text) sorts before them, and an ordinal enum (`low…urgent`) sorts
+    alphabetically — leave those as equality. Single-field lookups only — a composite is an exact-match
     index over its fields; declare the range lookup separately.
-  - **7-slot budget** — a schema has 7 fast equality-lookup slots (ownership ids +
-    `externalId` ride their own; `rangeEnabled` lookups use a row, not a slot, so
-    they don't count; a composite counts as ONE slot). An 8th equality lookup is
-    rejected unless it sets `allowOverflow` (a higher-cost secondary index).
+  - **7-slot budget** — each schema has 7 fast equality slots, taken by its equality
+    and composite lookups in declaration order and never freed when a lookup is
+    removed (range lookups use a row, not a slot; ownership ids + `externalId` ride
+    their own); a new equality or composite lookup past the 7 needs `allowOverflow`
+    (a higher-cost secondary index).
   - `sortBy` sets the equality-lookup listing order (`createdAt` default,
     `lastUpdated`, or a declared field), and is also what `sortFrom`/`sortTo`
     narrow against. The sorted field may be optional: records carrying no value
     for it are listed ahead of those that do, and are never inside a bounded
     window. Both `sortBy` and the sorted field's **type** are migration-locked,
     and an `array`/`object` field cannot be a `sortBy` target. Valid on a
-    composite too, ordering *within* a group (see below), not across the result.
+    composite too: queried with fewer values than it declares, a composite returns
+    groups (see below), and `sortBy` orders records inside the innermost group.
   - **Sensitive fields may be equality lookups** (HMAC blind index → exact
     find-by-value without storing the value in the clear), but never `rangeEnabled`
     (a hash is not orderable), and no `sortBy` may name a sensitive field. This
@@ -228,7 +220,11 @@ A schema additionally accepts:
   migration-locked**: a query may match a leading run of the list (the first
   field alone, the first two together, …) but never a later field by itself —
   declare a separate lookup for that. `unique` and `rangeEnabled` are refused on
-  a composite; `sortBy` and `allowOverflow` are still available. **Record-only**:
+  a composite; `sortBy` and `allowOverflow` are still available. Queried with fewer values
+  than it declares, a composite returns records grouped by the unspecified fields, in
+  declaration order: for each, records with no value for it first, then one group per
+  value compared as text after URL encoding (so `10` before `9`), with `sortBy` inside the
+  innermost group; `order=desc` reverses the whole result, groups included. **Record-only**:
   a schema declaring a composite must set `allowedSurfaces` to exactly `['record']`
   (or omit it — the loader defaults to `['record']`) — the platform's composite
   index has no document/user/entity reader.
@@ -250,23 +246,29 @@ A schema additionally accepts:
   keeps its live value, and `false` turns one off.
 - **`storageProfile`** — `STANDARD`, `LOW_LATENCY` or `LARGE_PAYLOAD`. Left out,
   the stored value is kept. Not `LARGE_PAYLOAD` with a public view in mode `record`.
+- **`recoveryWindowDays`** — how many days a replaced or deleted copy of the type's
+  stored objects is kept for recovery: `0` (no recovery copy: a replaced or deleted object is removed by the next lifecycle run, usually within a day or two), `35`, `90`, `180` or `365`. Left
+  out, the stored value is kept (a new type inherits its app context's, then the
+  account's, then 35). A value shorter than the one the type has (or would inherit)
+  can be set only by the account owner: the apply fails on that schema, and the owner
+  sets the value in the developer portal. Needs platform 0.52.0 or later.
 - **`itemType`** — on an `array` field only: the element type (`string`,
   `number`, `boolean`, `date` or `instant`). Needs platform 0.51.0 or later.
-- **`filterable` field ids are checked against the platform's own search-index keys.** A
-  `filterable: true` field whose `fieldId` collides with a platform-owned metadata key for a surface
-  the schema binds to would shadow the platform's value in the index, and the platform rejects it —
-  so it is reported here at validate/plan rather than failing partway through an apply. The reserved
-  set is per surface: `tenantId`, `owner_id`, `folderId`, `rootFolderId`, `recordType` for a schema
-  allowing `record`, plus `model_type` and `title` for one allowing `document`. A schema binding only
-  to `entity` reserves nothing, and a non-filterable field of any name is unaffected. `status` is
-  reserved on neither surface.
+- **`filterable` field ids must not shadow the platform's search-index keys** for a surface the
+  schema binds to; `validate`/`plan` report the collision the platform would reject mid-apply.
+  Reserved: `tenantId`, `owner_id`, `folderId`, `rootFolderId`, `recordType` for `record`, plus
+  `model_type` and `title` for `document`. An `entity`-only schema reserves nothing, non-filterable
+  fields are unaffected, and `status` is never reserved.
 - **`active`** — whether the schema accepts new records (inactive schemas reject
   creation). Defaults to active.
-- **`userId` / `scopes`** — schema-level ownership defaults, mirroring the
-  platform `SchemaRequest`: the principal `userId` plus `scopes`, namespaced
-  parent edges as `<namespace>:<value>` (`org:...`, `client:...`, or a namespace
-  you registered — at most two namespaces). With a scoped token these must be
-  consistent with the profile's `dataScope`.
+- **`userId` / `scopes`** — schema-level ownership defaults: the principal `userId`
+  plus `scopes`, namespaced parent edges as `<namespace>:<value>` (at most two
+  namespaces). Each namespace, `org` and `client` included, must be registered in
+  the app context before a write adds one of its values: declare it under
+  `namespaces` (with `entityBacked: false` for a free-form label), or `vectros
+  blueprint validate` warns (`undeclared-namespace`) and, unless the account already has
+  it, the apply is refused at that
+  step. With a scoped token these must be consistent with the profile's `dataScope`.
 - **`basedOn`** — id of an existing schema this one *customizes*, mirroring the
   platform's `basedOn` schema field. Required when a schema named `typeName`
   already exists in this context under a **different** owner (a create that
@@ -299,9 +301,13 @@ A schema additionally accepts:
   whose `allowedSurfaces` include `document`). Needs platform 0.50.0 or later.
 - **`appContext`** (top level) — the app context's own settings:
   `description`, `readAccessLogDefault`, `meteringAxis`, `principalBurstLimit`,
-  `principalUsageCap`, `allowSelfErasure`, `selfErasureGraceDays`. A create sends each one
-  declared; a re-apply updates the first five and reports, without changing, a different
-  `allowSelfErasure` or `selfErasureGraceDays` (those need the account owner's own credential).
+  `principalUsageCap`, `allowSelfErasure`, `selfErasureGraceDays`, `recoveryWindowDays`. A create
+  sends each one declared; a re-apply updates each declared setting that differs. A
+  `recoveryWindowDays` shorter than the context's (or, on a create, the account's) fails the
+  apply: only the account owner may shorten it, in the developer portal. `allowSelfErasure` and
+  `selfErasureGraceDays` are changed under the bootstrap credential, which holds the provisioning
+  capability they need; a platform older than 0.52.0 refuses that on an existing context, and the
+  re-apply then reports the difference and changes nothing.
 - **`publicView`** — makes the type's records readable without signing in,
   mirroring the platform's schema `publicView`: `mode` (`projection`, the
   default, copies only the listed `fields`; `record` makes every declared field
@@ -334,6 +340,17 @@ A schema additionally accepts:
   is not reset. Changing either needs the `public-publish` capability. Needs
   platform 0.51.0 or later (an earlier platform refuses both keys).
 
+### What account deletion removes
+
+When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's, and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. The user's version and audit history is kept, with sensitive data redacted. Self-deletion always keeps it; an erasure request can remove it instead with `auditDisposition: purge`.
+
+Design your types with this in mind:
+
+- **A person's own data** (their profile, their preferences, their private notes): stamp its records with the user only, and the deletion removes them.
+- **A public type** that holds a person's data: declare `publicView.ownedBy: [userId]`, and its records are deleted with the user even when they also carry a scope.
+- **A private type that an organisation also reads** (a membership, a sign-up with contact details): its records carry the organisation's scope as well as the user's, so they are kept when the person deletes their account. If they hold personal data the person expects to be removed, delete them yourself, for example from your server when the deletion completes, or tell your users they are kept.
+- **Data an organisation owns:** stamp it with the organisation, not with one staff member, or that person's deletion takes it with them.
+
 ### Access: `accessProfile`, `roles` and related elements
 
 `accessProfile` is the scope of the key `bootstrap` mints: an `allowedActions` list of
@@ -342,19 +359,17 @@ The CLI refuses control-plane resources here (its scope gate), so the key stays 
 The `accessProfile.dataScope` value lists accept a **`null` sentinel** — e.g.
 `{ "scope:org": ["org_x", null] }` grants `org_x`'s records **plus** tenant-level
 (owner-less / shared) records. Omitting `null` restricts the key to the listed
-owners only. Keys are `userId` (the principal) plus namespaced `scope:<ns>` scopes.
+owners only. Keys are `userId` (the principal) plus namespaced `scope:<ns>` scopes; each `scope:<ns>` key,
+`scope:org` and `scope:client` included, must name a namespace registered in the app context (platform 0.52.0
+or later), so declare it under `namespaces`.
 
-A blueprint may also declare top-level **`roles`** — a map of `roleId` → ordered
-scope clauses (each an `allowedActions` list with an optional `dataScope`). Unlike
-`accessProfile` (which scopes the service-principal key `bootstrap` mints), roles
-are reusable, identity-agnostic rules you bind to a principal *after* bootstrap with
-`vectros access grant --principal <p> --context <c> --role <roleId>`. `bootstrap` provisions the
-declared roles in the context but binds them to no one. The bundled `agentic-sdlc`
-ships an `editor` role for this — join your own user to the context so you can
-browse and curate the knowledge base in the app. Role clauses pass the same
-data-plane scope gate as `accessProfile`. A role whose `dataScope` uses `${{ self.* }}`,
-`${{ under.self.* }}` or `${{ member.* }}` cannot be composed into a trigger's grant (see
-`triggers` below).
+A blueprint may also declare top-level **`roles`**: a map of `roleId` → ordered scope clauses (each
+an `allowedActions` list with an optional `dataScope`). Unlike `accessProfile`, roles are
+identity-agnostic rules you bind to a principal *after* bootstrap with `vectros access grant
+--principal <p> --context <c> --role <roleId>`; `bootstrap` provisions them but binds them to no
+one. (The bundled `agentic-sdlc` ships an `editor` role for joining your own user to its context, to
+browse and curate its knowledge base in the app.) Role clauses pass the same data-plane scope gate
+as `accessProfile`.
 
 Instead of an inline `allowedActions` clause, `accessProfile` may declare
 **`roleIds`** — a list of one or more roles this SAME blueprint declares in
@@ -376,14 +391,10 @@ roles:
     - allowedActions: [records:r:hr]
 ```
 
-A blueprint may also declare a top-level **`fragments`** — a map of name →
-`dataScope`, purely an authoring convenience for when several role clauses
-would otherwise repeat an identical `dataScope` verbatim. Reference one from a
-clause with **`dataScopeRef`** instead of an inline `dataScope` — the two are
-mutually exclusive on the same clause, never both. A `dataScopeRef` is
-resolved to its fragment's literal `dataScope` before anything downstream
-(the CLI loader, the wire payload it sends) ever sees it — it is local sugar,
-never itself provisioned:
+A top-level **`fragments`** map (name → `dataScope`) saves repeating one `dataScope` across role
+clauses: a clause references one with **`dataScopeRef`** instead of an inline `dataScope` (never
+both). It is resolved to the literal `dataScope` before the CLI loader or the wire payload sees it,
+and is never provisioned itself:
 
 ```yaml
 fragments:
@@ -397,16 +408,11 @@ roles:
       dataScopeRef: ownOrg
 ```
 
-A blueprint may also declare a top-level **`roleAssumable`** — a map of
-`roleId` → grant, naming which values a holder of that role may become via
-`POST /v1/auth/token/assume`. It's a sibling of `roles`, not a field folded
-into a role's clause list, and every key it names must resolve to a role this
-same blueprint declares under `roles`. Its grammar is deliberately narrower
-than a clause's `dataScope`: every key must be a namespaced `scope:<ns>` (the
-principal — `userId` — can never be named here, unlike `dataScope`), and no
-value may be `null` (there's no tenant-level/owner-less reading to opt into —
-`/assume` always requests one concrete value). Values accept a plain literal,
-`${{ under.self.userId }}`, or `${{ member.scope.<namespace>[:level] }}`:
+A top-level **`roleAssumable`** map (a sibling of `roles`) names, per `roleId`, which values a
+holder of that role may become via `POST /v1/auth/token/assume`; every key must be a role declared
+under `roles`. Its grammar is narrower than `dataScope`'s: every key is a namespaced `scope:<ns>`
+(never `userId`), and no value may be `null` (`/assume` always requests one concrete value). Values
+are a literal, `${{ under.self.userId }}`, or `${{ member.scope.<namespace>[:level] }}`:
 
 ```yaml
 roleAssumable:
@@ -417,16 +423,13 @@ roles:
     - allowedActions: [records:r]
 ```
 
-Both `accessProfile` and each role clause may also carry an optional
-**`assignableRoles`** — a roleId allow-list restricting WHICH named roles that clause may compose
-into a delegated AccessProfile (`roleIds` composition). Orthogonal to `allowedActions`/`dataScope`:
-it narrows which roles the clause's authority may hand out, not how much data it reaches. Omitting
-it means no restriction; an EMPTY list is rejected rather than meaning "compose nothing", because an
-empty list states no rule. At most 20 entries, each matching the platform's roleId grammar,
-duplicates rejected. Entries are deliberately not resolved against this blueprint's own `roles` — a
-clause may legitimately name a role that already exists in the context. **Adoption note:** once a
-clause carries the field it can compose only the roles it names, so name every roleId the restricted
-clause still needs *before* adding it.
+`accessProfile` and each role clause may also carry **`assignableRoles`**: a roleId allow-list
+limiting which named roles that clause may compose into a delegated AccessProfile (`roleIds`). It
+narrows which roles the clause can hand out, not how much data it reaches. Omitted means no
+restriction; an empty list is rejected. At most 20 entries in the platform's roleId grammar, no
+duplicates, not resolved against this blueprint's `roles` (a clause may name a role already in the
+context). Once a clause carries it, it can compose only the roles it names, so list every roleId it
+still needs *before* adding it.
 
 **`capabilities`** — a list of platform capability names (distinct from the
 schema-level `capabilities` above), e.g. `capabilities: ['member-lifecycle']`.
@@ -445,11 +448,9 @@ is created.
 
 ### `scripts` and `triggers`
 
-A blueprint may declare a top-level **`scripts`** — a map of script name → declaration — carrying
-the source a trigger's `scriptRef` runs. Without it a blueprint can *name* a script but not *ship*
-one, and the adoption flow breaks in the middle: a trigger's `scriptRef` is checked when the rule is
-declared, not when it fires, so a rule naming a script that has no versions in the target context is
-refused outright.
+A blueprint may declare a top-level **`scripts`** map (script name → declaration) carrying the
+source a trigger's `scriptRef` runs. A rule's `scriptRef` is checked when the rule is declared, so a
+rule naming a script with no versions in the target context is refused.
 
 ```yaml
 schemas:
@@ -496,21 +497,14 @@ triggers:
   developer portal), and `vectros blueprint apply` reports every declared destination the applied version
   is not approved for, with the exact command that approves it.
 
-Both limits are counted in **UTF-8 bytes, not characters**, matching the platform — a source full of
-multi-byte characters can sit under 300,000 characters and still be over the limit.
+**There is no `path:`, by design.** A shipped script runs under its trigger's grant, so keeping the
+source inside the reviewed bundle keeps what runs inside what was reviewed.
 
-**There is no `path:`, and that is deliberate.** A shipped script runs under its trigger's declared
-grant, so it is live authority; a blueprint is a bundle someone reviews before applying it. Keeping
-the source inside the bundle keeps what runs inside what was reviewed — a path would let a blueprint
-pull in code the reviewer of the file never saw.
-
-**You cannot declare a version, and a trigger on a shipped script must use `version: latest`.**
-Versions are assigned by the platform, auto-incrementing per name, and a stored version is immutable
-— superseded, never edited. So a blueprint declares only the *current source* for a name. Pinning a
-trigger to a number would name a version the blueprint cannot know it produced, and the trap is what
-happens next: edit `source`, the push mints a new version, and the pinned rule goes on running the
-old code with nothing to tell you. A `scriptRef` naming a script this blueprint does **not** ship is
-unrestricted and may still pin a version — that is the "reference a script someone else pushed" case.
+**You cannot declare a version, and a trigger on a shipped script must use `version: latest`.** The
+platform assigns versions (auto-incrementing per name, each immutable), so a blueprint declares only
+the current source. A pin would name a version the blueprint cannot know it produced, and after an
+edit of `source` the pinned rule would keep running the old code silently. A `scriptRef` naming a
+script this blueprint does **not** ship may still pin a version.
 
 **Re-applying an unchanged blueprint pushes nothing.** An apply reads the name's current version
 first and only stores a new one when `source`, `declaredInputContract`, a declared `inputSchema` or `optInOperations` actually
@@ -586,74 +580,46 @@ triggers:
   trigger must itself hold whatever the rule asks for, so a broad read here demands a broad
   credential.
 
-- `firingSource.schemaName` + `firingSource.event` (`CREATE`/`UPDATE`/`DELETE`) — which schema
-  event invokes the script. `schemaName` must name a `typeName` this same blueprint declares
-  under `schemas:`.
-- `scriptRef.name` + `scriptRef.version` — the script to run. `version` is an exact version number
-  written as a string (`'3'`; an unquoted number is rejected), or the literal `"latest"` to float to whichever version is current when the trigger actually fires
-  (rather than pinning to the version current at blueprint-apply time).
-
-  ⚠️ **If the script is one this blueprint SHIPS via `scripts:`, `latest` is the only accepted
-  value** — a pin is rejected at authoring time. Version numbers are assigned by the platform, so a
-  blueprint cannot know which number its own source landed on, and a pin would keep running the
-  superseded version after the source was edited. The freedom to pin applies to a `scriptRef` naming
-  a script this blueprint does not ship, which is what the example above does.
-- A grant — `roleIds` (composed from `roles`, every id must resolve to a role this blueprint
-  declares) **or** an inline `allowedActions`/`dataScope` pair, mutually exclusive, the same XOR
-  shape `accessProfile` uses. This is the authority the script executes under — least-privilege,
-  scoped to only what the trigger's own logic needs, never inherited from whoever applies the
-  blueprint.
+- `firingSource.schemaName` + `firingSource.event` (`CREATE`/`UPDATE`/`DELETE`): the schema event
+  that runs the script; `schemaName` must be a `typeName` this blueprint declares.
+- `scriptRef.name` + `scriptRef.version`: the script to run. `version` is an exact version as a
+  string (`'3'`; an unquoted number is rejected) or `"latest"`, which resolves to the current
+  version when the trigger fires. A script this blueprint ships accepts only `latest` (see above);
+  the example pins `'3'` because it names a script the blueprint does not ship.
+- A grant: `roleIds` (each a role this blueprint declares) **or** an inline
+  `allowedActions`/`dataScope` pair, the same either-or shape as `accessProfile`. The script runs
+  under it, never under the applier's authority, so scope it to what the trigger needs.
 - `manifest` (optional) — a list of host-object verbs (e.g. `records.get`) further narrowing what
   the script may call, on top of whatever the grant above would otherwise permit. Never widens it.
-- `dataScope` values may use `${{ input.<dim> }}` — resolves to a stamped dimension on the record
-  whose change fired the trigger. This placeholder is valid **only** inside a
-  `triggers[<name>].dataScope` value; it is rejected everywhere `roles`/`accessProfile` accept a
-  placeholder. The reverse also holds: `${{ self.* }}`, `${{ under.self.* }}` and `${{ member.* }}`
-  resolve against the trigger's own principal, not yours, so they are refused in a trigger's grant —
-  in an inline `dataScope`, and in the `dataScope` of any role its `roleIds` composes. Confine a
-  trigger's grant with `${{ input.* }}` or literal values; a role that uses `self`/`member`
-  placeholders is fine for an `accessProfile` but cannot be a trigger's grant.
+- `dataScope` values may use `${{ input.<dim> }}`, a stamped dimension of the record that fired the
+  trigger; it is valid **only** in a trigger's `dataScope`. Conversely `${{ self.* }}`,
+  `${{ under.self.* }}` and `${{ member.* }}` would resolve against the trigger's own principal, so they
+  are refused in a trigger's grant, inline or in a role its `roleIds` composes; such a role still
+  works for an `accessProfile`.
 
-**Removing a trigger de-provisions it, on `vectros bootstrap` and on `vectros blueprint apply
---prune`.** Triggers are the one thing an apply reconciles by *absence* as well as presence:
-delete an entry from `triggers` and re-run `vectros bootstrap`, and its rule and the access
-profile behind it are deleted, so a trigger you removed cannot keep acting under a grant that
-outlived it. `vectros blueprint apply` deletes nothing unless you pass `--prune`; without it a
-removed trigger stays live and the command says so. Its service principal is kept, so re-adding
-the same trigger later reattaches to the same identity rather than creating a second one. Only a
-trigger this blueprint created is removed: its stored `provisionedBy` marker must equal the
-blueprint's `name`, and its service principal must be the one this blueprint would have created
-for a trigger of that name. Triggers created outside this blueprint, another blueprint's
-triggers, and triggers with no marker are never touched. Both checks read stored markers, not
-verified identities, and the name comes from the blueprint file, so a file that reuses another
-blueprint's `name` and omits some of its triggers removes them. Keep each blueprint's `name`
-unique.
-Nothing else a blueprint declares is ever deleted by removing it: drop a `schemas` entry and the
-schema (and its records) stay, drop a `roles` entry and the role stays, since either could be in
-use by something this blueprint cannot see.
+**Removing a trigger de-provisions it**, on `vectros bootstrap` and on `vectros blueprint apply
+--prune` (without `--prune`, `apply` deletes nothing and says the trigger stays live). Its rule and
+access profile are deleted; its service principal is kept, so re-adding the trigger reattaches to
+the same identity. Only a trigger this blueprint created is removed: its stored `provisionedBy`
+marker must equal the blueprint's `name` and its service principal must be the one this blueprint
+would create for that trigger name; any other trigger, marked or not, is never touched. Both are
+stored markers, not verified identities, so a file reusing another blueprint's `name` can remove
+that blueprint's triggers: keep each `name` unique. Removing any other entry (a schema and its
+records, a role) deletes nothing, since something this blueprint cannot see may use it.
 
-**Removing a script does NOT de-provision it** — the deliberate counterpoint to the paragraph above,
-and the asymmetry to remember. Drop an entry from `scripts` and re-apply, and every stored version
-stays. Each version does carry a record of which blueprint pushed it (used to gate PUSHING a new
-version onto an existing name — see the next paragraph), but there is no second, principal-shaped
-factor to pair that marker with the way a trigger row has one, so deleting on it alone would still be
-unrecoverable — the stored source is the only copy. The platform refuses (`409`) to delete a version
-still referenced by a live trigger rule — directly, by a pinned `scriptRef`, or via `"latest"` when the
-version being deleted is the current newest of its name — so re-point or remove the trigger first. An
-unreferenced script version is inert, so leaving it costs storage and nothing else. Remove one
-deliberately with `vectros scripts delete`, after `vectros scripts list` shows you what a context
-holds.
+**Removing a script does NOT de-provision it**: every stored version stays, since the stored source
+is the only copy and there is no second factor to pair with the blueprint marker as a trigger has.
+The platform refuses (`409`) to delete a version a live trigger rule references, pinned or as the
+current `latest`, so re-point or remove the trigger first. An unreferenced version only costs
+storage; remove one with `vectros scripts delete` after `vectros scripts list`.
 
-**Pushing onto a name you don't already own is refused.** Before superseding a script name that
-already has a version, the loader checks who pushed the current one: a name already marked for a
-*different* blueprint is refused outright (push under a different name instead); a name with no
-marker at all (hand-authored, or pushed before this marker existed) is refused unless the operator
-re-runs with `--allow-script-adoption` — a flag only the operator running `bootstrap` or `vectros blueprint apply` can supply, never
-something a blueprint can declare for itself. A blueprint that already owns a name (or is pushing it
-for the first time) needs neither. Adoption itself is subject to the platform's own authorization on
-top of this flag: an account owner can adopt any unmarked name, but one Dev Portal team member cannot
-adopt a name a *different* team member hand-pushed — see the CLI's own `AUTHORING.md` for the full
-mechanism.
+**Pushing onto a script name you don't own is refused.** A name whose current version another
+blueprint pushed is refused outright (use a different name). A name with no marker (hand-pushed, or
+pushed before markers existed) is refused unless the operator passes `--allow-script-adoption` to
+`bootstrap` or `vectros blueprint apply`, which a blueprint cannot declare for itself; the
+platform's own authorization still applies, so an account owner can adopt any unmarked name but a
+Dev Portal team member cannot adopt a name a different team member hand-pushed. A name this
+blueprint owns, or a new one, needs neither. See the CLI's AUTHORING.md for the full mechanism.
 
 ### `issuers` and `identityProjectionClaims`
 
@@ -706,20 +672,17 @@ actually asserts. Each is read from the verified token first, falling back to `u
 configured) only for names still missing. Omit to capture nothing beyond email. At most 20 entries
 of at most 64 characters; a duplicate is rejected rather than deduplicated.
 
-The top-level **`identityProjectionClaims`** is the other half: it declares which of those captured
-names are projected, read-only, onto access profiles in this blueprint's app context. Capture and
-projection are separate opt-ins — capturing stores a claim against the user, projecting exposes it
-on a profile — and declaring a name no issuer captures simply never fills. A profile's projection
-fills once, the first time a sign-in for that principal can supply a value (for an invited member,
-not until they accept and sign in), and never updates again; editing the list therefore affects only
-profiles not yet filled, and re-applying a blueprint does not re-project existing ones. Omit to leave
-the context's declaration unchanged; an empty list declares that nothing is projected.
-**The declaration takes effect only when the app context is CREATED.** Re-applying a blueprint against a
-context that already exists does not change it, in either direction — an edited or newly declared list is not
-applied and an empty list does not disable projection. Change an existing context's declaration through the
-platform API instead. Like
-`issuers`, it applies in the **bootstrap-token phase** — setting it needs the platform provisioning
-capability, which only that phase's credential carries.
+The top-level **`identityProjectionClaims`** declares which captured names are projected, read-only,
+onto access profiles in this app context; capturing and projecting are separate opt-ins, and a name
+no issuer captures never fills. Since platform 0.52.0, each sign-in to this context brings the
+member's projection in line with the list and the provider's current claims (changed values updated,
+new names added, removed or no-longer-asserted names removed); a member who never signs in here
+keeps their values, and an invited member has none until they accept and sign in. Omit to leave the
+declaration unchanged; an empty list projects nothing. A re-apply updates the declaration, and
+`blueprint plan` shows each name added or removed (a rename shows as both). Like `issuers`, it
+applies in the **bootstrap-token phase**, whose credential carries the provisioning capability it
+needs; a platform older than 0.52.0 refuses the change on an existing context, and the apply reports
+the difference and changes nothing.
 
 ### `namespaces`
 
@@ -748,30 +711,22 @@ blueprint's own `contextId` by default**.
   still surfaces at apply, same as any other non-idempotent-registration collision.
 - `entityBacked` (optional) — when `true`, every value in this namespace must resolve
   to an existing identity entity; when `false`/omitted, values are free-form strings
-  validated by grammar only.
-- `membershipRecordType` + `membershipTargetField` — optional, declared together
-  (or both omitted): which record type + field hold grants of this namespace's
-  values. `membershipRecordType` must name a `typeName` **this same blueprint**
-  declares under `schemas:` — membership can only resolve over a record type the
-  blueprint itself ships, never one that merely already exists in the target
-  context. Declaring this grants nobody anything on its own; a role opts in
-  explicitly with `${{ member.scope.<namespace> }}` in its `dataScope`.
+  validated by grammar only. The namespace itself must still be registered (this
+  declaration does that) before any write adds one of its values.
+- `membershipRecordType` + `membershipTargetField` — optional, together: the record type and field
+  holding grants of this namespace's values. The type must be one this blueprint declares under
+  `schemas:`. It grants nothing by itself: a role opts in with `${{ member.scope.<namespace> }}` in
+  its `dataScope`.
 - `membershipLevelField` + `membershipLevels` — optional, declared together: the
   field naming a grant's level (so the same user can hold different levels in
   different values of this namespace) and the complete set of level labels allowed.
-- `tenantWide` (optional, default `false`) — request the platform's tenant-wide
-  registration form (visible to every context in the account) instead of this
-  blueprint's own context. Declaring it is not a grant on its own: the applying
-  credential must separately hold OWNER-only authority, and the CLI refuses to even
-  request it without an explicit `--allow-tenant-wide-namespaces` flag at
-  `bootstrap`/apply time — a blueprint cannot make this happen by itself.
+- `tenantWide` (default `false`) — register tenant-wide (visible to every context in the account).
+  The applying credential needs owner-only authority, and the CLI requests it only with
+  `--allow-tenant-wide-namespaces`.
 
-Registration is **not idempotent server-side**: a re-apply whose declaration matches
-what's already registered converges silently, but one that disagrees with the live
-registration fails the apply rather than silently overwriting it. For a `tenantWide`
-namespace this includes a collision with a **different** blueprint's (or a manual)
-registration of the same name — that always fails rather than being silently adopted,
-since a tenant-wide row is co-owned by no single blueprint.
+Registration is **not idempotent server-side**: a re-apply matching the live registration converges,
+but one that disagrees fails rather than overwriting it. A `tenantWide` namespace already registered
+by another blueprint or by hand always fails rather than being adopted.
 
 ### `identities`
 
@@ -799,40 +754,25 @@ owned by a declared `team` identity:
 identityOverrides: { "scope:org": "${{ identities.team }}" }
 ```
 
-Resolution is its own creds-bearing pass, between the loader's two stages (the reason
-`identities` is deliberately absent from `BLUEPRINT_FIELD_PHASES` below). It runs after the
-app context, the service principal and the declared `namespaces` exist, because an identity
-in a namespace the blueprint declares needs that namespace registered first, and before
-issuers and the in-context load (schemas, access profile, key, seed). Every *declared*
-identity is ensured to exist, under the bootstrap credential, whether or not anything in
-the blueprint actually references it. Where each row lives follows its namespace: a `user`
-(like `servicePrincipal`), and an entity in a tenant-wide namespace, is tenant-placed and
-survives `context destroy`; an entity in a namespace the blueprint declares (context-owned
-by default) is placed in the blueprint's context and erased with it. Every
-`${{ identities.<name> }}` token is then substituted with the resolved principal's bare
-(unprefixed) id before those later stages run. A `user`
-identity defaults to `HUMAN` (the blueprint's own `servicePrincipal` is the
-separate SERVICE credential).
+Resolution runs in its own pass, after the app context, service principal and declared `namespaces`
+exist (an identity in a declared namespace needs it registered) and before issuers and the
+in-context load (schemas, access profile, key, seed), so it is not in `BLUEPRINT_FIELD_PHASES`.
+Every declared identity is ensured to exist under the bootstrap credential, referenced or not. A
+`user` (like `servicePrincipal`), or an entity in a tenant-wide namespace, is tenant-placed and
+survives `context destroy`; an entity in a namespace the blueprint declares lives in the blueprint's
+context and is erased with it. Each token is then replaced by the bare (unprefixed) principal id. A
+`user` identity defaults to `HUMAN` (the blueprint's `servicePrincipal` is the separate SERVICE
+credential).
 
-Two things are caught **offline**, at `validate`/`plan`, rather than surfacing
-only as a live apply failure: a `${{ identities.<name> }}` token that names an
-identity NOT declared in the `identities` block is a parse-time error, and only
-the **whole identity id** can be referenced — a dotted property access like
-`${{ identities.team.externalId }}` is rejected, since the resolver only ever
-has a bare id to substitute, never the declaration's other fields. A declared
-name is separately constrained to letters/digits/underscore, not starting with a
-digit (`demoOrg`, not `demo-org`) — the same grammar a `${{ identities.<name> }}`
-token itself can match. A name outside it is rejected as a parse error at
-declare time (`validate`/`plan`), not silently accepted as unreferenceable.
-
+`validate`/`plan` refuse, offline, a token naming an undeclared identity and a dotted property
+access such as `${{ identities.team.externalId }}` (only the whole id can be referenced). A declared
+name must be letters, digits and underscore, not starting with a digit (`demoOrg`, not `demo-org`);
+others are refused the same way.
 ### Loader phases
 
-Which top-level fields apply in which loader phase isn't something you have to
-infer or remember: `BLUEPRINT_FIELD_PHASES` (exported alongside `Blueprint`) is a
-`{ fieldName: 'bootstrap' | 'in-context' }` map you can inspect directly —
-`@vectros-ai/cli`'s own `vectros blueprint plan` preview derives its
-`[<phase>-token phase]` annotations from this same map, so the two can't drift.
-`identities` isn't in it, for the reason given above.
+`BLUEPRINT_FIELD_PHASES` (exported) maps each top-level field to `'bootstrap'` or `'in-context'`;
+`vectros blueprint plan` derives its phase annotations from it. `identities` is not in it (see
+above).
 
 ### `agents`
 
@@ -901,11 +841,9 @@ roles, scripts and triggers, and its `vectros agents` command group reads and wr
 declared schema, and a stable `externalId` (the idempotency key, and the value another seed's `reference`
 field resolves against). A record seed carries its payload in `fields`; a document seed carries `title` and
 non-empty `text`, and may carry `fields`. Optional `scopes` (at most two `namespace:value` entries) set the
-item's ownership; `[]` makes it private to the seeding principal. `vectros bootstrap` creates the seed
+item's ownership; `[]` makes it private to the seeding principal. Each namespace a seed's `scopes` names must
+be registered (declared under `namespaces`, or already held by the account). `vectros bootstrap` creates the seed
 unless you pass `--no-seed`; `vectros blueprint apply` creates it only with `--seed`.
-
-The elements from `roles` through `seed` are **optional and backward-compatible**: a
-blueprint that omits them parses and provisions exactly as before.
 
 ## Inputs
 
@@ -943,8 +881,8 @@ heavily-commented exemplar — copy it to start.
 `boolean`, `date`, `instant`, `enum`, `array`, `object`, `reference`, `geo`, `asset`,
 `assets`.
 The format keeps `fieldType` a free-form string for forward-compat, so an unsupported
-value (e.g. `string[]` — a string array is **`array`**) parses fine but **400s at
-`createSchema`** on a live apply. The bundled-library tests include a `fieldType`
+value (e.g. `string[]` — a string array is **`array`**) parses fine but **fails with a `400` at
+schema creation** on a live apply. The bundled-library tests include a `fieldType`
 allowlist guard so this fails at PR time, not on apply.
 
 **Authoring a `reference` field.** A field with `fieldType: 'reference'` declares a typed
