@@ -277,7 +277,7 @@ test('GUARD: every bundled blueprint is structurally valid', () => {
 
 test('GUARD: every bundled field uses a platform-supported fieldType', () => {
   // The blueprint format keeps fieldType free-form (forward-compat), but the live
-  // partner API rejects unknown types at createSchema time — e.g. `string[]` →
+  // Vectros API rejects unknown types at createSchema time — e.g. `string[]` →
   // 400 "Allowed: [enum, boolean, number, array, reference, date, object, string]".
   // The fake-client harness can't catch that, so guard it here at change-time
   // (a string array is `array`, not `string[]`).

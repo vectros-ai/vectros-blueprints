@@ -3,6 +3,19 @@
 All notable changes to `@vectros-ai/blueprints` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## 0.24.1 — 2026-12-11
+
+### Changed
+
+- **`publicView.windowState` is accepted and ignored**, like `publicViewVersion`: the read-only state of the publish-time
+  window the platform returns from 0.53.0, so a view copied from a read can be pasted into a blueprint unchanged.
+
+### Docs
+
+- **`identityProjectionClaims`: a name removed from the list is left out of every profile read at once** (platform 0.53.0 or
+  later), not only at the member's next sign-in. A declared name's value still changes only at a sign-in, so a member who never
+  signs in here keeps their values for the names still declared. The README and the field's documentation say so.
+
 ## 0.24.0 — 2026-12-06
 
 ### Added

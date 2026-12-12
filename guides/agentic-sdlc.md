@@ -164,7 +164,7 @@ limit**. Two things to know:
 - The limit is **per tenant**, counts **writes + searches** (read-only `GET`s are
   exempt), and is **shared across all of a tenant's keys** — so don't try to go
   faster by running parallel ingests under different keys; they share one bucket.
-- The **free tier allows only tens of writes per minute**; higher plans allow more.
+- The **free tier allows 200 writes and searches per minute**; higher plans allow more.
   Check your plan's exact limit in the API rate-limits documentation.
 
 So pace the ingest: keep writes **well under your plan's per-minute limit** — for

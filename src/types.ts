@@ -674,6 +674,8 @@ const BlueprintPublicViewSchema = z
     // Server-managed and ignored on a write; accepted (any number, as the platform accepts it) so a view copied from a
     // read can be pasted in unchanged.
     publicViewVersion: z.number().optional(),
+    // Read-only, the state of the publish-time window: accepted and ignored for the same reason.
+    windowState: z.object({ status: z.string().optional(), stoppedAtLimit: z.boolean().optional() }).passthrough().optional(),
   })
   .strict()
   .superRefine((pv, ctx) => {
@@ -4358,8 +4360,9 @@ export const BlueprintSchema = z
      * <p><b>Kept in step at each sign-in (platform 0.52.0 or later).</b> Each time a member signs in to
      * this app context, their projection is brought in line with this list and the claims the provider asserts:
      * a changed value is updated, a newly declared name is added, and a name removed from the list, or
-     * no longer asserted, is removed. A projection changes at its member's next sign-in here, not before;
-     * one whose member never signs in here keeps its values; an INVITED member has none until they accept and sign in.
+     * no longer asserted, is removed. Since platform 0.53.0, a name removed from the list is also left out of every
+     * profile read at once; a declared name's value changes only at its member's next sign-in here, so one whose member
+     * never signs in here keeps its values for the names still declared; an INVITED member has none until they accept and sign in.
      *
      * <p><b>Authority.</b> Setting this needs the platform provisioning capability — the same
      * authority the bootstrap credential already uses to register issuers and declare namespaces.

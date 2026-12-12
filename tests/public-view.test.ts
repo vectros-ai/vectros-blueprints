@@ -155,6 +155,11 @@ test('publicView: publicViewVersion (server-managed) is accepted, so a view copi
   assert.deepEqual(issues(withSchema({ publicView: { mode: 'record', ownedBy: ['scope:org'], publicViewVersion: 3 } })), []);
 });
 
+test('publicView: windowState (read-only) is accepted, so a view copied from a read can be pasted in', () => {
+  assert.deepEqual(issues(withSchema({ publicView: { mode: 'record', ownedBy: ['scope:org'],
+    windowState: { status: 'unavailable', stoppedAtLimit: true } } })), []);
+});
+
 test('publicView offline limits at their edges: values, fields, ownedBy, search, mode', () => {
   const rec = { mode: 'record', ownedBy: ['scope:org'] };
   const pw = (values: unknown[], fieldType = 'string') =>

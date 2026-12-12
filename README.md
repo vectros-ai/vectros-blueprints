@@ -342,7 +342,7 @@ A schema additionally accepts:
 
 ### What account deletion removes
 
-When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's, and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. The user's version and audit history is kept, with sensitive data redacted. Self-deletion always keeps it; an erasure request can remove it instead with `auditDisposition: purge`.
+When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's (a folder that still holds a kept item is kept), and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. The user's version and audit history is kept, with sensitive data redacted. Self-deletion always keeps it; an erasure request can remove it instead with `auditDisposition: purge`.
 
 Design your types with this in mind:
 
@@ -390,6 +390,8 @@ roles:
   hr-admin:
     - allowedActions: [records:r:hr]
 ```
+
+A composition over the scope-size limit is refused (`400`).
 
 A top-level **`fragments`** map (name → `dataScope`) saves repeating one `dataScope` across role
 clauses: a clause references one with **`dataScopeRef`** instead of an inline `dataScope` (never
@@ -637,7 +639,8 @@ the developer portal) and is written as a lowercase DNS name such as `acme.com`,
 the registration to that domain — a token matches only when its `hd` claim equals it. Google Workspace emits
 `hd` natively; other identity providers need a claims-mapping rule that emits a claim named exactly `hd`, and
 a token without a matching one is not matched at all, so scoping an issuer whose users sign in without it
-locks them out. An unverified domain fails the apply with the platform's `400`.
+locks them out. An unverified domain fails the
+apply (`400`); the issuer takes sign-ins only while the domain stays verified.
 Omitting it on a re-apply leaves an existing scope unchanged. On platform 0.45.0 and later a scope is removed only
 from a registration that already holds the unrestricted `(issuer, audience)` pair, which one created with a domain
 normally does not: `vectros issuers update --clear-restricted-to-domain` is refused for it. To get an unrestricted
@@ -676,8 +679,9 @@ The top-level **`identityProjectionClaims`** declares which captured names are p
 onto access profiles in this app context; capturing and projecting are separate opt-ins, and a name
 no issuer captures never fills. Since platform 0.52.0, each sign-in to this context brings the
 member's projection in line with the list and the provider's current claims (changed values updated,
-new names added, removed or no-longer-asserted names removed); a member who never signs in here
-keeps their values, and an invited member has none until they accept and sign in. Omit to leave the
+new names added, removed or no-longer-asserted names removed). Since platform 0.53.0, a name removed
+from the list is also left out of every profile read at once; a member who never signs in here keeps
+their values for the names still declared, and an invited member has none until they accept and sign in. Omit to leave the
 declaration unchanged; an empty list projects nothing. A re-apply updates the declaration, and
 `blueprint plan` shows each name added or removed (a rename shows as both). Like `issuers`, it
 applies in the **bootstrap-token phase**, whose credential carries the provisioning capability it
@@ -726,7 +730,7 @@ blueprint's own `contextId` by default**.
 
 Registration is **not idempotent server-side**: a re-apply matching the live registration converges,
 but one that disagrees fails rather than overwriting it. A `tenantWide` namespace already registered
-by another blueprint or by hand always fails rather than being adopted.
+by another blueprint or by hand fails unless adopted with `--adopt-tenant-wide-namespace` (every declared setting must match).
 
 ### `identities`
 
@@ -941,8 +945,7 @@ Blueprints are tested **like code**, in two layers:
 ## Security & trust
 
 Vectros enforces per-customer, fail-closed isolation and least-privilege scoped keys, with a
-tamper-evident audit and version history. Customer-facing surfaces are hardened through extensive
-adversarial security review. For the full trust posture, drawn plainly with its boundaries, see the
+tamper-evident audit and version history. See the
 [compliance and trust guide](https://docs.vectros.ai/guides/operations-trust/compliance).
 
 ## License

@@ -1,7 +1,7 @@
 /**
  * The README's worked YAML examples must actually parse.
  *
- * WHY THIS EXISTS. README.md ships to npm and to the public GitHub mirror, and a partner copies a
+ * WHY THIS EXISTS. README.md ships to npm and to the public GitHub mirror, and a developer copies a
  * worked example verbatim — it is the most-executed code in the package and the only code in it
  * that nothing compiled or ran. The trigger example shipped in a state where `parseBlueprint`
  * rejected it, two of the reasons introduced by the very commit whose message claimed the example
@@ -96,7 +96,7 @@ test('every whole-blueprint YAML example in the README parses', () => {
       if (err instanceof BlueprintValidationError) {
         const detail = err.issues.map((issue) => `      ${issue.path}: ${issue.message}`).join('\n');
         assert.fail(
-          `README blueprint example #${i + 1} does not parse — a partner copying it gets:\n${detail}`,
+          `README blueprint example #${i + 1} does not parse — a developer copying it gets:\n${detail}`,
         );
       }
       throw err;
