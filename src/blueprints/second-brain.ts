@@ -95,7 +95,7 @@ const secondBrain: Blueprint = {
       //     has a position. (Sorting by an OPTIONAL payload field is also fine — notes
       //     lacking it are ordered ahead of those that have it, never dropped.)
       //   • `status` — EQUALITY: "show archived notes".
-      //   • `capturedAt` — RANGE: ordered `from`/`to`/`prefix` ("captured in 2026-06").
+      //   • `capturedAt` — RANGE: ordered `from`/`to` ("captured in June").
       // `externalId` has a built-in first-class finder — look it up directly, never
       // redeclare it here. Equality lookups use the 7 fast index slots (2 used here);
       // range lookups use a relationship row, billed at the range rate.

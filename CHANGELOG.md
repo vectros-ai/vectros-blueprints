@@ -3,6 +3,56 @@
 All notable changes to `@vectros-ai/blueprints` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## 1.0.0 — 2026-12-24
+
+### Breaking changes
+
+- **`publicView.ownedBy` is replaced by `erasedWith`.** A blueprint that declares `publicView.ownedBy` is refused. To migrate: move
+  the same list to the schema's `erasedWith`. A type already stored with `publicView.ownedBy` keeps working, and applying the same list
+  as `erasedWith` changes nothing.
+- **`textSource`, `ocrConfidence` and `ocrLowConfidenceWordRatio` are reserved on document types.** A document type that declares a
+  filterable field with one of these names is refused. To migrate: rename the field, or do not make it filterable.
+- **Names that start with `vectros`, in any letter case, are reserved.** `vectros blueprint validate` refuses them. To migrate: rename
+  the field. `parseBlueprint` still loads a blueprint that declares such a name, so you can read and tear down an existing type.
+
+### Added
+
+- **`erasedWith` on a schema** lists the subjects a record or typed document is erased with: `userId`, up to two `scope:<namespace>`
+  entries, or both. When any one of them is erased, every record and typed document of the type that carries it is deleted, even if it
+  also carries another owner. It is required with `publicView` and declared on a base schema only. `null` removes it; leaving it out
+  keeps the stored value.
+- **`connectors:`** declares the app context's hosted MCP connector (at most one): its `name`, `status`, `posture`, `toolAllowlist` and
+  the `idp` its members sign in with. A `clientSecret` is refused: set it with `vectros connector set-secret`.
+- **`backfill: true` on a schema** starts a backfill of the type's existing records when an apply makes one necessary.
+- **Data export settings:**
+  - `excludeFromPersonExport` on a schema leaves the type's records and documents out of a person's data export.
+    `appContext.excludeUntypedFromPersonExport` does the same for folders and for documents with no schema. The account owner can still
+    include them in one export.
+  - `appContext.allowSelfExport` lets signed-in end users export their own data. `appContext.selfExportMasksSensitive` masks sensitive
+    fields in that export. Both are off by default.
+  - `appContext.selfExportReadyEmail` is the email that tells an end user their export is ready. It is on by default; `false` turns it
+    off for the app context. `appContext.selfExportReadyEmailOptional: true` lets a single export request turn it off.
+- **Nested `fields`** on an `object` field, or on an `array` field with `itemType: object`, declare the fields inside the object: at
+  most 4 levels deep, and 100 inside one top-level field. A nested field cannot be `searchable`, `filterable`, `inline`, `sensitive`, a
+  reference, a `geo` or an image type, and cannot set `documentTypes`, `geocode`, `validation.minItems` or `validation.maxItems`.
+- **Array types such as `string[]`** are accepted as a `fieldType`: `string[]`, `number[]`, `boolean[]`, `date[]`, `instant[]` and
+  `object[]` mean an `array` field with that `itemType`.
+- New exports:
+  - Connectors: `CONNECTOR_TOOL_NAMES`, `CONNECTOR_READ_ONLY_TOOL_NAMES`, `CONNECTOR_CUSTOM_TOOL_PREFIX`,
+    `connectorNeedsRootKey`, `BlueprintConnector`, `ConnectorToolName`.
+  - Fields: `ARRAY_ITEM_TYPES`, `arrayAliasItemType`, `NESTED_FIELD_TYPES`, `MAX_NESTED_FIELD_DEPTH`, `MAX_NESTED_FIELDS_PER_FIELD`,
+    `BlueprintNestedFieldDef`.
+  - Reserved names: `RESERVED_FIELD_NAMES`, `RESERVED_FIELD_NAME_PREFIX`, `hasReservedPlatformPrefix(name)`.
+
+### Fixed
+
+- **A `dataScope` keyed `"*"` is accepted.** It states a rule for every dimension the clause does not name. Quote it in YAML (`"*":`).
+
+### Docs
+
+- The README says that `vectros bootstrap`, like `vectros blueprint apply`, deletes a trigger you removed only with `--prune`.
+- **The commands in the `agentic-sdlc` guide name the tenant** (`--tenant live`), which CLI 1.0.0 requires.
+
 ## 0.24.1 — 2026-12-11
 
 ### Changed

@@ -42,6 +42,7 @@ A blueprint is one YAML or JSON document. Its top-level elements:
 | `scripts`, `triggers` | no | Stored script source, and rules that run a script when a record is written. |
 | `agents` | no | Stored agents: a model, a system prompt, tools, limits and a budget per name. Needs `formatVersion: 2`. |
 | `issuers`, `identityProjectionClaims` | no | Trusted identity providers for token exchange, and which of their claims become access-profile values. |
+| `connectors` | no | The app context's hosted MCP connector (at most one): what an MCP client such as Claude can reach, and the identity provider its members sign in with. See [`connectors`](#connectors). |
 | `namespaces`, `identities` | no | Entity namespaces to register, and named principals other elements can reference. |
 | `inputs` | no | Values supplied at install time and used as `${{ inputs.<name> }}`. See [Inputs](#inputs). |
 | `include`, `stacks` | no | Part files for a blueprint split across files, and named groups of them applied one at a time (see `composeBlueprint` under [Exports](#exports)). |
@@ -113,6 +114,9 @@ const mine = parseBlueprintJson(jsonText);     // parse + validate untrusted JSO
   omitted. Unlike `contextName` (the author's fixed name for the app), `companyName` varies per
   install (typically from an `${{ inputs.x }}` value) and brands platform-sent correspondence such
   as invite emails, alongside `contextName`.
+- `CONNECTOR_TOOL_NAMES` / `CONNECTOR_READ_ONLY_TOOL_NAMES` / `CONNECTOR_CUSTOM_TOOL_PREFIX` / `connectorNeedsRootKey(c)` —
+  the Vectros MCP tools a connector can expose, the ones that only read data, the prefix reserved for custom tools, and
+  whether a connector's `posture` and `toolAllowlist` expose a tool that writes data (which only a root API key may set).
 - `isRestrictedToDomainName(value)` — whether a string is a valid issuer `restrictedToDomain` (a
   lowercase ASCII DNS name), for a tool that takes the value from elsewhere, such as a command-line
   flag.
@@ -143,7 +147,12 @@ none is refused), `allowedSurfaces` (`record` by default) and its `fields`.
 `fields[]` describes the record's payload. `externalId` is the record's built-in identifier,
 and `userId` and `scopes` are its ownership keys; the platform rejects these three, and `partnerUserId`, as payload
 keys on a record or document, so never declare one as a field. `vectros blueprint validate` and `plan`
-warn about a field with one of these names.
+refuse a field with one of these names on a schema for records or documents.
+
+Names that start with `vectros`, in any letter case, are kept for platform fields
+(`RESERVED_FIELD_NAME_PREFIX`, `hasReservedPlatformPrefix`). `parseBlueprint` still loads a
+blueprint that declares one, so an older type can be read and torn down; `vectros blueprint
+validate` reports it, and the platform refuses such a name when a schema adds it.
 
 A schema's `fields[]` carry, beyond the basics (`fieldId`, `fieldType`,
 `required`, `searchable`, `filterable`, `enumValues`, `description`):
@@ -182,8 +191,8 @@ A schema additionally accepts:
   choose deliberately:
   - `unique` enforces a uniqueness constraint. Single-field lookups only.
   - **equality (default) vs. `rangeEnabled`** — equality for ids/foreign keys/
-    status enums/categories; `rangeEnabled` (ordered `from`/`to`/`prefix`, billed
-    at the range rate) for values you query as an order (**dates, sequences,
+    status enums/categories; `rangeEnabled` (ordered `from`/`to`, plus `prefix`
+    on a `string` field, billed at the range rate) for values you query as an order (**dates, sequences,
     scores, versions**). Order follows the declared `fieldType`: `number` fields order
     numerically, `date` and `instant` fields chronologically, while strings are compared after
     URL encoding, so letters, digits and `. - * _` sort in plain byte order (`1.10` before
@@ -205,7 +214,7 @@ A schema additionally accepts:
     composite too: queried with fewer values than it declares, a composite returns
     groups (see below), and `sortBy` orders records inside the innermost group.
   - **Sensitive fields may be equality lookups** (HMAC blind index → exact
-    find-by-value without storing the value in the clear), but never `rangeEnabled`
+    find-by-value without the value in the clear in the index), but never `rangeEnabled`
     (a hash is not orderable), and no `sortBy` may name a sensitive field. This
     applies per-field even inside a composite.
   Max 10. Do **not** list a reserved identifier (`externalId` or an ownership id) —
@@ -251,9 +260,30 @@ A schema additionally accepts:
   out, the stored value is kept (a new type inherits its app context's, then the
   account's, then 35). A value shorter than the one the type has (or would inherit)
   can be set only by the account owner: the apply fails on that schema, and the owner
-  sets the value in the developer portal. Needs platform 0.52.0 or later.
+  sets the value in the developer portal.
+- **`excludeFromPersonExport`** — `true` leaves the type's records and documents out of a
+  person's data export (the account owner can still include them in one export). Needs the
+  platform's provisioning capability, so the apply writes it in its own step under the
+  bootstrap credential pinned to the app context, which may change this one setting and
+  nothing else. In the default app context the apply reports the difference instead, and the
+  account's root API key can set it. A customization (`basedOn`) is left out when its base is,
+  whatever it declares. Left out, the stored value is kept.
+- **`backfill`** — `true` to start a backfill of the type's existing records when `apply` changes the schema in a way that leaves them owing one. Default `false`.
 - **`itemType`** — on an `array` field only: the element type (`string`,
-  `number`, `boolean`, `date` or `instant`). Needs platform 0.51.0 or later.
+  `number`, `boolean`, `date`, `instant`, or `object`). `fieldType: string[]` is the same as `fieldType: array` with
+  `itemType: string`, and likewise `number[]`, `boolean[]`, `date[]`, `instant[]` and
+  `object[]`.
+- **`fields`** — on an `object` field, or an `array` field with `itemType: object`: the
+  fields inside the object, each with `fieldId`, `fieldType` and optionally `required`,
+  `validation` and `enumValues`, at most 4 levels deep and 100 inside one top-level field. Each
+  declared value is checked on write and read back in its declared type; keys you do not
+  declare are kept. A nested field cannot be `searchable`, `filterable`, `inline`,
+  `sensitive` or a reference, and cannot set `documentTypes`, `geocode`,
+  `validation.minItems` or `validation.maxItems`.
+- **Reserved field names** — the platform keeps `partnerUserId`, `userId`, `scopes` and
+  `externalId` out of a record's or document's payload, so a field with one of these names on a
+  `record` or `document` schema can never hold a value. `RESERVED_FIELD_NAMES` lists them; the
+  parser accepts such a field, and the CLI's `validate` refuses it.
 - **`filterable` field ids must not shadow the platform's search-index keys** for a surface the
   schema binds to; `validate`/`plan` report the collision the platform would reject mid-apply.
   Reserved: `tenantId`, `owner_id`, `folderId`, `rootFolderId`, `recordType` for `record`, plus
@@ -285,50 +315,60 @@ A schema additionally accepts:
   `contentTypes` a subset of `image/jpeg`, `image/png`, `image/webp`,
   `image/gif`. Leaving the profile, or any of the three settings, out of a later
   apply keeps the stored value; the three settings are refused offline without
-  the profile declared beside them, even for a type already stored with it. Needs platform 0.50.0 or later.
+  the profile declared beside them, even for a type already stored with it.
 - **`documentTypes`** on a field of type `asset` (one image) or `assets` (up to
   20) — the public-media document types the field accepts. Required on both and
   allowed only on them; an asset field cannot be sensitive, searchable, an enum
-  or a reference, and is declared only on a base schema. On
-  platform 0.51.0 or later it may be declared on any base schema; its images
+  or a reference, and is declared only on a base schema. Its images
   are public only while the record is public under a `publicView` that serves
-  the field. Needs platform 0.50.0 or later.
+  the field.
 - **`geocode`** on a field of type `geo` — `{ from: [...] }` names the fields
   of the same schema that hold its address (at most 10, distinct, each `string`,
   `enum` or `number`, never `sensitive`). The platform looks up the field's
   location after each write that changes the address; a record carries its
   progress in `geocodeStatus`. Record schemas only (refused offline on a schema
-  whose `allowedSurfaces` include `document`). Needs platform 0.50.0 or later.
+  whose `allowedSurfaces` include `document`).
 - **`appContext`** (top level) — the app context's own settings:
   `description`, `readAccessLogDefault`, `meteringAxis`, `principalBurstLimit`,
-  `principalUsageCap`, `allowSelfErasure`, `selfErasureGraceDays`, `recoveryWindowDays`. A create
+  `principalUsageCap`, `allowSelfErasure`, `selfErasureGraceDays`, `excludeUntypedFromPersonExport`
+  (leaves the context's documents with no schema, and its folders, out of a person's data export), `allowSelfExport` (lets a signed-in end user export their own data),
+  `selfExportMasksSensitive` (masks sensitive fields in that export), `selfExportReadyEmail`
+  (`false` stops the email telling the user that export is ready; on by default),
+  `selfExportReadyEmailOptional` (`true` lets one export request turn that email off; off by default),
+  `recoveryWindowDays`. A create
   sends each one declared; a re-apply updates each declared setting that differs. A
   `recoveryWindowDays` shorter than the context's (or, on a create, the account's) fails the
-  apply: only the account owner may shorten it, in the developer portal. `allowSelfErasure` and
-  `selfErasureGraceDays` are changed under the bootstrap credential, which holds the provisioning
-  capability they need; a platform older than 0.52.0 refuses that on an existing context, and the
-  re-apply then reports the difference and changes nothing.
+  apply: only the account owner may shorten it, in the developer portal. `allowSelfErasure`,
+  `selfErasureGraceDays`, `excludeUntypedFromPersonExport`, `allowSelfExport`,
+  `selfExportMasksSensitive`, `selfExportReadyEmail` and `selfExportReadyEmailOptional` are changed under the bootstrap
+  credential, which holds the provisioning capability they need.
 - **`publicView`** — makes the type's records readable without signing in,
   mirroring the platform's schema `publicView`: `mode` (`projection`, the
   default, copies only the listed `fields`; `record` makes every declared field
-  public), `ownedBy` (`userId` and/or up to two `scope:<namespace>` entries),
-  and optionally `publishWhen` (`{ field, in }`: only records whose field holds
+  public), and optionally `publishWhen` (`{ field, in }`: only records whose field holds
   one of the values are public) and `search`. The `publishWhen`
   field must be a filterable `string`, `enum`, `number` or `boolean` field that is
   not sensitive and is a lookup field of its own, and each value must have its
   type (for an `enum`, be one of its `enumValues`); `validate` checks this offline. Declared on a base schema only,
   with `allowedSurfaces` omitted or `['record']`; a field that is sensitive or a
   reference can never be public. `null` removes the view; leaving the key out
-  keeps the stored one. Publishing needs the account's public access, switched
-  on by the account owner with the developer portal API.
-  Needs platform 0.50.0 or later.
+  keeps the stored one. Publishing needs the account's public access, which
+  the account owner switches on in the developer portal under **Public access**.
+- **`erasedWith`** lists the subjects a record or typed document of this type is erased
+  with: `userId`, `scope:<namespace>` (an entity-backed namespace), or several, at most
+  three with at most two namespaces. When any one of them is erased, every record and
+  typed document of the type that carries it is deleted, even if it also carries another
+  owner. Declare it on a base schema; its customizations (`basedOn`) follow it. A public
+  type (`publicView`) must declare it. A new record or typed document must carry a value
+  for every listed dimension, and an update cannot remove one. `null` removes it;
+  leaving the key out keeps the stored one.
 
   A `projection` view may list a `geo` field and must then say how precisely
   it is public in `publicView.geoPrecision`: `{ <field>: 'exact' }`, or a whole
   number of metres from 100 to 100000, the minimum edge of the grid cell whose
   centre the public copy holds (the record itself keeps the exact location).
   Changing a published precision, in either direction, counts as making more
-  data public. Needs platform 0.50.0 or later.
+  data public.
 
   `publicView.cacheSeconds` (a whole number of seconds, 0 to 86400; 0, or
   omitted on a first declaration, never caches) lets the edge serve the type's public answers from its
@@ -337,18 +377,18 @@ A schema additionally accepts:
   public, within the public budget and an hourly cap. A record that newly becomes public shows in a cached list or
   search when its cached copy expires. A view declared without one of them keeps the live value on a
   re-apply (`vectros blueprint apply` reads it first), so caching set elsewhere
-  is not reset. Changing either needs the `public-publish` capability. Needs
-  platform 0.51.0 or later (an earlier platform refuses both keys).
+  is not reset. Changing either needs the `public-publish` capability.
 
 ### What account deletion removes
 
-When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's (a folder that still holds a kept item is kept), and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. The user's version and audit history is kept, with sensitive data redacted. Self-deletion always keeps it; an erasure request can remove it instead with `auditDisposition: purge`.
+When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's (a folder that still holds a kept item, or a type other records still use, is kept), and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. By default the user's version and audit history is kept, with only the fields your schemas declare `sensitive` redacted. An erasure request can remove it instead with `auditDisposition: purge`. For self-deletion, choose **Delete** under *History when a user deletes their own account* in the developer portal (**Settings**, compliance retention).
 
 Design your types with this in mind:
 
-- **A person's own data** (their profile, their preferences, their private notes): stamp its records with the user only, and the deletion removes them.
-- **A public type** that holds a person's data: declare `publicView.ownedBy: [userId]`, and its records are deleted with the user even when they also carry a scope.
-- **A private type that an organisation also reads** (a membership, a sign-up with contact details): its records carry the organisation's scope as well as the user's, so they are kept when the person deletes their account. If they hold personal data the person expects to be removed, delete them yourself, for example from your server when the deletion completes, or tell your users they are kept.
+- **A person's own data** (their profile, their preferences, their private notes): declare `erasedWith: [userId]` on the type, and the person's deletion removes its records even when an organisation's stamp is on them too.
+- **A public type** declares `erasedWith` (it is required there): its records are deleted with any one of the listed owners.
+- `erasedWith` applies to records and typed documents. Folders and untyped documents follow the rule above.
+- **A private type that an organisation also reads** (a membership, a sign-up with contact details): its records carry the organisation's scope as well as the user's, so they are kept when the person deletes their account. If they hold personal data the person expects to be removed, delete them yourself, for example from your server when the deletion completes, or tell your users they are kept, or declare `erasedWith: [userId]` on the type so the person's deletion removes them.
 - **Data an organisation owns:** stamp it with the organisation, not with one staff member, or that person's deletion takes it with them.
 
 ### Access: `accessProfile`, `roles` and related elements
@@ -359,9 +399,10 @@ The CLI refuses control-plane resources here (its scope gate), so the key stays 
 The `accessProfile.dataScope` value lists accept a **`null` sentinel** — e.g.
 `{ "scope:org": ["org_x", null] }` grants `org_x`'s records **plus** tenant-level
 (owner-less / shared) records. Omitting `null` restricts the key to the listed
-owners only. Keys are `userId` (the principal) plus namespaced `scope:<ns>` scopes; each `scope:<ns>` key,
-`scope:org` and `scope:client` included, must name a namespace registered in the app context (platform 0.52.0
-or later), so declare it under `namespaces`.
+owners only. Keys are `userId` (the principal), namespaced `scope:<ns>` scopes, and `"*"`, a default rule for
+every dimension the clause does not name (a dimension named in the same clause takes precedence; quote it in YAML,
+`"*":`, since a bare `*` starts a YAML alias). Each `scope:<ns>` key,
+`scope:org` and `scope:client` included, must name a namespace registered in the app context, so declare it under `namespaces`.
 
 A blueprint may also declare top-level **`roles`**: a map of `roleId` → ordered scope clauses (each
 an `allowedActions` list with an optional `dataScope`). Unlike `accessProfile`, roles are
@@ -445,7 +486,7 @@ grantable, since that set is a platform property. **This field parses and
 validates; it does not, by itself, cause anything to be granted.** Whether it
 has any effect depends on the tool applying your blueprint. `@vectros-ai/cli`
 forwards it as the platform's `granted_capabilities`, and its scope gate admits only
-`member-lifecycle` and `delegate-principal-stamp`; any other name is refused before anything
+`member-lifecycle`, `delegate-principal-stamp` and `mcp-connect`; any other name is refused before anything
 is created.
 
 ### `scripts` and `triggers`
@@ -481,19 +522,20 @@ triggers:
 
 - The map **key is the script's name** — the same name a `scriptRef.name` resolves against. 1–64
   characters of letters, digits, `_` and `-`.
-- `source` — **required**, non-blank, at most 300,000 UTF-8 bytes. **Nothing parses it**, here or on
-  the platform: it is stored as written, so a syntax error stays invisible until the version first
-  runs, where it surfaces as a script error from the rule that dispatched it.
+- `source` — **required**, non-blank, at most 300,000 UTF-8 bytes. This package does not parse it, and
+  the platform stores it as written. The CLI's `blueprint validate`, `plan` and `apply` compile it and
+  refuse a syntax error; otherwise a syntax error first shows when the version runs, as a script error
+  from the rule that dispatched it.
 - `declaredInputContract` — optional, at most 50,000 UTF-8 bytes. It documents the input shape for a
   human reading the blueprint; nothing enforces it.
 - `inputSchema` — optional: the input contract the platform enforces on every call of the version, in
   the platform's small JSON Schema dialect (a root `{ type: object }`; `type`, `description`, `enum`;
   `properties`, `required`, `additionalProperties` on objects; `items` on arrays; at most 5 levels and
-  16,384 bytes). `validate` checks it with the platform's rules. Needs platform 0.50.0 or later.
+  16,384 bytes). `validate` checks it with the platform's rules.
 - `optInOperations` — optional: the operation names this version declares. The platform decides which names a version may
   declare. This package checks that each entry is a non-empty string and that the list is not longer than the platform
-  accepts; the platform's own check is the authority. Needs platform 0.50.0 or later.
-- `destinations` — optional (needs platform 0.51.0 or later): the destinations (by alias) this script may call: a lowercase letter, then 1 to 39
+  accepts; the platform's own check is the authority.
+- `destinations` — optional: the destinations (by alias) this script may call: a lowercase letter, then 1 to 39
   lowercase letters, digits or `-`, each listed once. Not part of the version. It is checked, never granted:
   an account owner approves each script version for each destination (`vectros scripts approve`, or the
   developer portal), and `vectros blueprint apply` reports every declared destination the applied version
@@ -599,8 +641,8 @@ triggers:
   are refused in a trigger's grant, inline or in a role its `roleIds` composes; such a role still
   works for an `accessProfile`.
 
-**Removing a trigger de-provisions it**, on `vectros bootstrap` and on `vectros blueprint apply
---prune` (without `--prune`, `apply` deletes nothing and says the trigger stays live). Its rule and
+**Removing a trigger de-provisions it when you pass `--prune`**, to `vectros bootstrap` or to `vectros blueprint
+apply` (without `--prune` neither deletes anything, and the trigger stays live). Its rule and
 access profile are deleted; its service principal is kept, so re-adding the trigger reattaches to
 the same identity. Only a trigger this blueprint created is removed: its stored `provisionedBy`
 marker must equal the blueprint's `name` and its service principal must be the one this blueprint
@@ -641,13 +683,13 @@ the registration to that domain — a token matches only when its `hd` claim equ
 a token without a matching one is not matched at all, so scoping an issuer whose users sign in without it
 locks them out. An unverified domain fails the
 apply (`400`); the issuer takes sign-ins only while the domain stays verified.
-Omitting it on a re-apply leaves an existing scope unchanged. On platform 0.45.0 and later a scope is removed only
+Omitting it on a re-apply leaves an existing scope unchanged. A scope is removed only
 from a registration that already holds the unrestricted `(issuer, audience)` pair, which one created with a domain
 normally does not: `vectros issuers update --clear-restricted-to-domain` is refused for it. To get an unrestricted
 issuer, delete the scoped one, declare a new one without `restrictedToDomain`, and verify it with
 `vectros issuers verify`. A context holds one active issuer, and an issuer that any user has been created or
 matched through cannot be deleted; in that case declare the new issuer under a different app context. An issuer declared WITHOUT it starts
-`pending_verification` on platform 0.45.0 and later and accepts no token until you prove you control the identity
+`pending_verification` and accepts no token until you prove you control the identity
 provider: `vectros bootstrap` or `vectros blueprint apply` (`@vectros-ai/cli` 0.23.0 and later) still finishes and exits `0`, prints the challenge and the command that answers it
 (`vectros issuers verify`) at the end of its output, and exits `4` for a pending issuer only when given `--require-verified-issuers`. A tenant is capped at 50 registered issuers. Unlike `schemas`/`accessProfile`/
 `roles` (applied under a per-context token), issuers are applied in the loader's
@@ -666,7 +708,7 @@ One IdP account serving several contexts therefore needs one entry per context,
 each in that context's own blueprint; that is no extra work, since the
 `(issuer, audience)` uniqueness rule already forces a separate entry per context.
 
-**`acceptedIdTokenClientIds`** lists other client ids an ID token from this identity provider may be addressed to, for an app's in-app account deletion (`/v1/me/erasure`) when the registration's `audience` is an API rather than the app (Auth0, for example): up to 10, each non-blank, at most 255 characters, each once. Leaving it out of a later apply keeps the stored list; an empty list keeps only `audience`. Needs platform 0.50.0 or later.
+**`acceptedIdTokenClientIds`** lists other client ids an ID token from this identity provider may be addressed to, for an app's in-app account deletion (`/v1/me/erasure`) when the registration's `audience` is an API rather than the app (Auth0, for example): up to 10, each non-blank, at most 255 characters, each once. Leaving it out of a later apply keeps the stored list; an empty list keeps only `audience`.
 
 **`capturedClaims`** names additional OIDC claims — beyond `emailClaim`, which keeps its own field —
 to read from this issuer's tokens on every successful exchange and store as your tenant's golden
@@ -677,16 +719,55 @@ of at most 64 characters; a duplicate is rejected rather than deduplicated.
 
 The top-level **`identityProjectionClaims`** declares which captured names are projected, read-only,
 onto access profiles in this app context; capturing and projecting are separate opt-ins, and a name
-no issuer captures never fills. Since platform 0.52.0, each sign-in to this context brings the
+no issuer captures never fills. Each sign-in to this context brings the
 member's projection in line with the list and the provider's current claims (changed values updated,
-new names added, removed or no-longer-asserted names removed). Since platform 0.53.0, a name removed
+new names added, removed or no-longer-asserted names removed). A name removed
 from the list is also left out of every profile read at once; a member who never signs in here keeps
 their values for the names still declared, and an invited member has none until they accept and sign in. Omit to leave the
 declaration unchanged; an empty list projects nothing. A re-apply updates the declaration, and
 `blueprint plan` shows each name added or removed (a rename shows as both). Like `issuers`, it
 applies in the **bootstrap-token phase**, whose credential carries the provisioning capability it
-needs; a platform older than 0.52.0 refuses the change on an existing context, and the apply reports
-the difference and changes nothing.
+needs.
+
+### `connectors`
+
+At most one entry: the app context's hosted MCP connector, which lets an MCP client such as Claude reach the context
+over the web while its members sign in with your identity provider.
+
+```yaml
+connectors:
+  - name: Support desk            # what members see when they connect
+    posture: readOnly             # the default; 'full' exposes every tool
+    toolAllowlist: [record_get]   # tools added on top of the posture
+    idp:
+      type: oidc
+      oauthClientId: 0f3c2a8e-1b7d-4c55-9a61-2d4e8f0b7c19
+      clientType: confidential    # or public
+      scopes: [openid, email, profile, offline_access]
+```
+
+`contextId` may be given and must equal the blueprint's. `status` (`active` or `disabled`) is optional; omitted, the
+apply leaves the connector's status alone. `idp.mode` is `byo` (the only mode), and `idp.audience`, when set, must equal
+the audience of the context's registered issuer, which must be active before the connector can be created: until then the apply
+finishes without the connector and prints what to run once the issuer is active.
+`toolAllowlist` names Vectros MCP tools (`CONNECTOR_TOOL_NAMES`); a name starting with `x_` is
+reserved and refused. An omitted `posture` is `readOnly` and an omitted `toolAllowlist` is empty, so a re-apply converges on
+what the file says.
+
+Three things are never in a blueprint, and the apply never does them:
+
+- **The client secret.** `idp.clientSecret` is refused. Set it after the apply with `vectros connector set-secret`, which
+  reads it from a hidden prompt or standard input.
+- **A change only the account's root API key may make**: `posture: full`, a tool that writes data
+  (`connectorNeedsRootKey`), and turning on or changing the sign-in of a connector that exposes one. The apply runs under
+  the sign-in's provisioning credential, so it refuses such a change before writing anything (or, when the connector does not
+  exist yet and the context has no active issuer, finishes without it) and names the `vectros connector create` or `update` command to run with
+  the root key.
+- **A different OAuth client.** `idp.type`, `idp.mode` and `idp.oauthClientId` cannot change in place: a different
+  client needs a new connector, with a new url.
+
+Removing the entry leaves the connector in place. The apply prints the connector's url and its IdP callback URI, which
+the OAuth client must register as its redirect URI.
 
 ### `namespaces`
 
@@ -709,10 +790,11 @@ blueprint's own `contextId` by default**.
   shadows a tenant-wide one of the same name for this context's own callers.
 - `specificityRank` — an integer `0..1_000_000`, this namespace's position in the
   account's specificity order (breaks ties when a caller holds two scope dimensions
-  at once). Must be unique among this blueprint's own namespaces; the platform is the
-  only party that can see the rest of the account's registrations (including `org`=
-  1000 and `client`=2000 where an account holds them), so a collision with those or another blueprint's namespace
-  still surfaces at apply, same as any other non-idempotent-registration collision.
+  at once). Must be unique among this blueprint's own namespaces. `vectros blueprint
+  apply` and `blueprint plan --tenant` (CLI 1.0.0 or later) also read the account's
+  registrations it is checked against (the tenant-wide ones, and for a context-owned
+  namespace its context's own; including `org`=1000 and `client`=2000 where an account
+  holds them) and stop before writing anything when the rank is already in use.
 - `entityBacked` (optional) — when `true`, every value in this namespace must resolve
   to an existing identity entity; when `false`/omitted, values are free-form strings
   validated by grammar only. The namespace itself must still be registered (this
@@ -730,7 +812,8 @@ blueprint's own `contextId` by default**.
 
 Registration is **not idempotent server-side**: a re-apply matching the live registration converges,
 but one that disagrees fails rather than overwriting it. A `tenantWide` namespace already registered
-by another blueprint or by hand fails unless adopted with `--adopt-tenant-wide-namespace` (every declared setting must match).
+by another blueprint or by hand fails unless adopted with `--adopt-tenant-wide-namespace` (every declared setting must match, except that
+membership levels may be added when the namespace keeps its membership records in the blueprint's context).
 
 ### `identities`
 
@@ -772,6 +855,7 @@ credential).
 access such as `${{ identities.team.externalId }}` (only the whole id can be referenced). A declared
 name must be letters, digits and underscore, not starting with a digit (`demoOrg`, not `demo-org`);
 others are refused the same way.
+
 ### Loader phases
 
 `BLUEPRINT_FIELD_PHASES` (exported) maps each top-level field to `'bootstrap'` or `'in-context'`;
@@ -819,7 +903,7 @@ platform's limits: at most 50 tools, each named once; `limits.maxWrites` of at l
 `allowWrites: true`; `limits.maxToolCalls` not set to 0 when tools are listed; and the name and length
 rules.
 
-A tool entry can instead offer a stored script: give it a `script` (`{ name, version }`, the same reference a trigger carries, `version` a version number as a string or `latest`) and, optionally, a `description` for the model (1 to 1,024 characters, on a script tool only). The script version must declare an `inputSchema`; a tool on a script the blueprint ships must use `latest` (a blueprint rule, as for triggers, because the blueprint cannot know which version number its source lands on; the platform itself also accepts a pinned version), and `validate` refuses one whose shipped entry declares no `inputSchema`. The tool's `name` is its own and must not be a catalog tool's. Saving the agent needs a credential allowed to run the script (`scripts:x`), and a run executes it under the run's caller's own credential; the platform checks both. Needs platform 0.50.0 or later.
+A tool entry can instead offer a stored script: give it a `script` (`{ name, version }`, the same reference a trigger carries, `version` a version number as a string or `latest`) and, optionally, a `description` for the model (1 to 1,024 characters, on a script tool only). The script version must declare an `inputSchema`; a tool on a script the blueprint ships must use `latest` (a blueprint rule, as for triggers, because the blueprint cannot know which version number its source lands on; the platform itself also accepts a pinned version), and `validate` refuses one whose shipped entry declares no `inputSchema`. The tool's `name` is its own and must not be a catalog tool's or start with `vectros_`. Saving the agent needs a credential allowed to run the script (`scripts:x`), and a run executes it under the run's caller's own credential; the platform checks both.
 
 `budget.periods` caps what all of the agent's runs may spend per `HOUR`, `DAY`, `WEEK` or `MONTH`
 (calendar periods at UTC-05:00, the clock of the monthly bill), at most one cap per period; `validate`
@@ -883,11 +967,12 @@ heavily-commented exemplar — copy it to start.
 
 **`fieldType` must be a platform-supported type** — one of `string`, `number`,
 `boolean`, `date`, `instant`, `enum`, `array`, `object`, `reference`, `geo`, `asset`,
-`assets`.
+`assets`, or an array form (`string[]`, `number[]`, `boolean[]`, `date[]`, `instant[]`,
+`object[]`).
 The format keeps `fieldType` a free-form string for forward-compat, so an unsupported
-value (e.g. `string[]` — a string array is **`array`**) parses fine but **fails with a `400` at
-schema creation** on a live apply. The bundled-library tests include a `fieldType`
-allowlist guard so this fails at PR time, not on apply.
+value parses fine but **fails with a `400` at schema creation** on a live apply; the CLI's
+`validate`, `plan` and `lint` report it as an error first. The bundled-library tests include
+a `fieldType` allowlist guard so this fails at PR time, not on apply.
 
 **Authoring a `reference` field.** A field with `fieldType: 'reference'` declares a typed
 link to another record. The blueprint format carries these extra authoring keys:
@@ -933,7 +1018,7 @@ Blueprints are tested **like code**, in two layers:
    with a fake client, plus the structural + scope-gate + `fieldType` guards here. A
    new blueprint the loader can't provision fails here.
 2. **Live credential proof (one-time, on a new/changed blueprint):**
-   `vectros blueprint-test <name>` against your tenant (apply → assert a real `ssk_*`
+   `vectros blueprint-test <name> --tenant test` against your tenant (apply → assert a real `ssk_*`
    ping → created-only teardown). Needs a bootstrap token — see the `@vectros-ai/cli`
    docs.
 

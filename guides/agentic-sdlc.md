@@ -58,7 +58,7 @@ schemas + a scoped key (and wire your MCP client).
 ```bash
 npm i -g @vectros-ai/cli
 vectros login                                          # one-time, browser sign-in
-vectros bootstrap --blueprint agentic-sdlc --no-seed --yes
+vectros bootstrap --tenant live --blueprint agentic-sdlc --no-seed --yes
 vectros whoami                                         # confirm tenant + scoped key
 ```
 
@@ -67,7 +67,7 @@ vectros whoami                                         # confirm tenant + scoped
 ```powershell
 npm i -g "@vectros-ai/cli"
 vectros login                                          # one-time, browser sign-in
-vectros bootstrap --blueprint agentic-sdlc --no-seed --yes
+vectros bootstrap --tenant live --blueprint agentic-sdlc --no-seed --yes
 vectros whoami
 ```
 
@@ -77,11 +77,11 @@ and safe-merges an entry naming only that non-secret alias into your **Claude
 Desktop** config; use `--client code` for **Claude Code**, or `--no-merge` to emit
 the snippet without writing a file. Restart your MCP client to load it. (Prefer not
 to install globally? Prefix each command with `npx -y`, e.g.
-`npx -y @vectros-ai/cli bootstrap …` — on PowerShell quote the spec:
+`npx -y @vectros-ai/cli bootstrap --tenant live …` — on PowerShell quote the spec:
 `npx -y "@vectros-ai/cli" …`.)
 
-Add `--tenant test` to provision into the **test tenant** first (useful for a
-dry-run before committing to your live tenant). Omit for live (the default).
+Use `--tenant test` instead to provision into the **test tenant** first (useful for a
+dry-run before committing to your live tenant). There is no default.
 
 ### Browse it as yourself — grant your user access
 
@@ -102,7 +102,7 @@ agent only archives); bind it to your user two ways:
   needed:
 
   ```bash
-  vectros access grant --principal me --context agentic-sdlc --role editor
+  vectros access grant --principal me --context agentic-sdlc --tenant live --role editor
   ```
 
   (Prefer an explicit id? `vectros identity list --type user` lists every tenant
@@ -306,7 +306,7 @@ not a third leg.
 Enroll a person (or their agent) in one step:
 
 ```bash
-vectros join agentic-sdlc --role member
+vectros join agentic-sdlc --tenant live --role member
 ```
 
 `join` grants the `member` role, issues a key, and stores it in the local

@@ -34,7 +34,7 @@ function withSchema(schema: Record<string, unknown>): unknown {
       {
         typeName: 'thing',
         displayName: 'Thing',
-        fields: [{ fieldId: 'externalId', fieldType: 'string', required: true }],
+        fields: [{ fieldId: 'sku', fieldType: 'string', required: true }],
         ...schema,
       },
     ],
@@ -161,11 +161,11 @@ test('rejects an unknown capabilities key (strict)', () => {
 test('accepts lookupFields in object form (+ unique) and mixed with strings', () => {
   const bp = parseBlueprint(
     withSchema({
-      lookupFields: ['externalId', { fieldName: 'email', unique: true }],
+      lookupFields: ['sku', { fieldName: 'email', unique: true }],
     }),
   );
   assert.deepEqual(bp.schemas[0].lookupFields, [
-    'externalId',
+    'sku',
     { fieldName: 'email', unique: true },
   ]);
 });
@@ -198,11 +198,11 @@ test('rejects an unknown key inside a lookupFields object (strict)', () => {
 test('BACK-COMPAT: a v1-flat blueprint (string lookupFields, no new fields) still parses', () => {
   const bp = parseBlueprint(
     withSchema({
-      fields: [{ fieldId: 'externalId', fieldType: 'string', required: true }],
-      lookupFields: ['externalId'],
+      fields: [{ fieldId: 'sku', fieldType: 'string', required: true }],
+      lookupFields: ['sku'],
     }),
   );
-  assert.deepEqual(bp.schemas[0].lookupFields, ['externalId']);
+  assert.deepEqual(bp.schemas[0].lookupFields, ['sku']);
   assert.equal(bp.schemas[0].fields[0].validation, undefined);
   assert.equal(bp.schemas[0].fields[0].renderHints, undefined);
   assert.equal(bp.schemas[0].fields[0].sensitive, undefined);

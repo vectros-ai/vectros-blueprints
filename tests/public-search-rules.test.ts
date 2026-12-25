@@ -38,7 +38,7 @@ function issues(input: unknown): string[] {
   }
 }
 
-const record = (search: string[], extra: Record<string, unknown> = {}) => ({ publicView: { mode: 'record', ownedBy: ['userId'], search, ...extra } });
+const record = (search: string[], extra: Record<string, unknown> = {}) => ({ erasedWith: ['userId'], publicView: { mode: 'record', search, ...extra } });
 
 test('record mode: indexMode must cover each offered search mode', () => {
   // left out, a re-apply keeps the stored mode, which the format cannot see: not checked
@@ -58,7 +58,7 @@ test('record mode: needs a searchable field that is not sensitive', () => {
 });
 
 test('projection mode: needs a listed string field; the indexMode does not bind it', () => {
-  const projection = (fields: string[]) => ({ publicView: { fields, ownedBy: ['userId'], search: ['text'] } });
+  const projection = (fields: string[]) => ({ erasedWith: ['userId'], publicView: { fields, search: ['text'] } });
   assert.ok(issues(bp(projection(['count']))).some((i) => /at least one listed field of type string/.test(i)));
   assert.deepEqual(issues(bp(projection(['title', 'count']))), []);
 });
@@ -78,5 +78,5 @@ test('a filterable field or a publishWhen field may not carry a name the search 
     ),
   );
   // without public search the names are harmless
-  assert.ok(!issues(bp({ fields, publicView: { mode: 'record', ownedBy: ['userId'] } })).some((i) => /search engine/.test(i)));
+  assert.ok(!issues(bp({ fields, erasedWith: ['userId'], publicView: { mode: 'record' } })).some((i) => /search engine/.test(i)));
 });

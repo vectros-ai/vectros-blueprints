@@ -1,0 +1,27 @@
+{
+  "description": "Shared by this package's reserved-prefix.test.ts and the platform's own parity test: each name the platform prefix rule refuses, and each it leaves free. A name is lower-cased and compared, so a non-ASCII letter whose upper case is a prefix letter (the long s, U+017F) does not match. Change both implementations together.",
+  "prefix": "vectros",
+  "reserved": [
+    "vectros",
+    "vectrosOcrEngine",
+    "VectrosId",
+    "VECTROS",
+    "VECTROS_id",
+    "vEcTrOs-x",
+    "vectros_",
+    "vectros1"
+  ],
+  "free": [
+    "vectro",
+    "vector",
+    "myVectros",
+    "_vectros",
+    "x-vectros",
+    "v_ectros",
+    "vectr0s",
+    "ectros",
+    "title",
+    "vectroſ",
+    "vectroſX"
+  ]
+}

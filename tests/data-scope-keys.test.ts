@@ -1,7 +1,8 @@
 /**
  * `dataScope` KEYS — on both `accessProfile.dataScope` and every
- * `roles[].*.dataScope` clause. `userId` is the one non-namespaced key this
- * field allows (the principal dimension); every other key must be a
+ * `roles[].*.dataScope` clause. The non-namespaced keys this field allows are
+ * `userId` (the principal dimension) and `'*'` (a default rule for every
+ * dimension the clause does not name); every other key must be a
  * grammar-valid, non-forbidden `scope:<ns>`. VALUES are out of scope here
  * (a richer grammar — literal, `null` sentinel, or a runtime `${{ self.* }}`/
  * `${{ under.self.* }}` placeholder, the latter confined by the separate
@@ -204,4 +205,108 @@ test('accessProfile.dataScope: a BAD key with a ${{ self.* }} value gets BOTH is
     messages.some((m) => m.includes('self.*')),
     `expected a self.* placement issue too, got ${JSON.stringify(messages)}`,
   );
+});
+
+// ── the '*' key: a default rule for every dimension the clause does not name ──
+//
+// The platform accepts '*' as a dataScope key on every clause this lint covers (an access
+// profile's inline clause, a role clause and a trigger's own grant), so the lint must too.
+// A dimension named in the same clause takes precedence over it.
+
+test("accessProfile.dataScope: ACCEPTS the '*' key", () => {
+  const bp = parseBlueprint(
+    minimal({ accessProfile: { allowedActions: ['records:r'], dataScope: { '*': ['${{ any }}', null] } } }),
+  );
+  assert.deepEqual(bp.accessProfile.dataScope?.['*'], ['${{ any }}', null]);
+});
+
+test("roles[].dataScope: ACCEPTS '*' beside an explicitly named dimension", () => {
+  const bp = parseBlueprint(
+    minimal({
+      roles: {
+        member: [
+          { allowedActions: ['records:cru'], dataScope: { '*': ['${{ any }}'], 'scope:org': ['${{ self.scope.org }}'] } },
+        ],
+      },
+    } as Partial<Blueprint>),
+  );
+  assert.deepEqual(bp.roles?.member[0].dataScope, { '*': ['${{ any }}'], 'scope:org': ['${{ self.scope.org }}'] });
+});
+
+test("fragments: ACCEPTS a fragment keyed '*', and a clause referencing it expands to it", () => {
+  const bp = parseBlueprint(
+    minimal({
+      fragments: { anywhere: { '*': ['${{ any }}', null] } },
+      roles: { member: [{ allowedActions: ['records:r'], dataScopeRef: 'anywhere' }] },
+    } as Partial<Blueprint>),
+  );
+  assert.deepEqual(bp.roles?.member[0].dataScope, { '*': ['${{ any }}', null] });
+});
+
+test("triggers[].dataScope: ACCEPTS the '*' key", () => {
+  const bp = parseBlueprint({
+    ...minimal({
+      schemas: [{ typeName: 'intake', displayName: 'Intake', fields: [], capabilities: { triggersEnabled: true } }],
+    } as Partial<Blueprint>),
+    triggers: {
+      'on-intake-create': {
+        firingSource: { schemaName: 'intake', event: 'CREATE' },
+        scriptRef: { name: 'notify-assignee', version: '3' },
+        fields: [],
+        allowedActions: ['records:u'],
+        dataScope: { '*': ['${{ any }}'] },
+      },
+    },
+  });
+  assert.deepEqual(bp.triggers?.['on-intake-create'].dataScope, { '*': ['${{ any }}'] });
+});
+
+// Only the exact key: anything merely wildcard-shaped is still an unknown key, as it is on the platform.
+for (const key of ['**', '*:org', 'scope:*', ' *', '* ', 'scope:org*']) {
+  test(`roles[].dataScope: REJECTS the wildcard-shaped key ${JSON.stringify(key)}`, () => {
+    const paths = issuePaths(
+      minimal({
+        roles: { member: [{ allowedActions: ['records:r'], dataScope: { [key]: ['${{ any }}'] } }] },
+      } as Partial<Blueprint>),
+    );
+    assert.ok(
+      paths.includes(`roles.member[0].dataScope.${key}`),
+      `expected an issue on the ${JSON.stringify(key)} key, got ${JSON.stringify(paths)}`,
+    );
+  });
+}
+
+test("roles[].dataScope: '*' with an EMPTY value list is still rejected (it states no rule)", () => {
+  const paths = issuePaths(
+    minimal({
+      roles: { member: [{ allowedActions: ['records:r'], dataScope: { '*': [] } }] },
+    } as Partial<Blueprint>),
+  );
+  assert.ok(
+    paths.some((p) => p.startsWith('roles.member[0].dataScope.*')),
+    `expected an issue on the empty '*' list, got ${JSON.stringify(paths)}`,
+  );
+});
+
+test("an unknown key's message names all three accepted key forms", () => {
+  try {
+    parseBlueprint(minimal({ accessProfile: { allowedActions: ['records:r'], dataScope: { orgId: ['x'] } } }));
+    assert.fail('expected a BlueprintValidationError');
+  } catch (err) {
+    assert.ok(err instanceof BlueprintValidationError);
+    const message = err.issues.find((i) => i.path === 'accessProfile.dataScope.orgId')?.message ?? '';
+    assert.match(message, /'userId'/);
+    assert.match(message, /'\*'/);
+    assert.match(message, /'scope:<namespace>'/);
+  }
+});
+
+test("roles[].dataScope: 'partnerUserId' is still refused beside an accepted '*' key (the platform rejects the internal alias at its boundary)", () => {
+  const paths = issuePaths(
+    minimal({
+      roles: { member: [{ allowedActions: ['records:r'], dataScope: { '*': ['${{ any }}'], partnerUserId: ['u_1'] } }] },
+    } as Partial<Blueprint>),
+  );
+  assert.ok(paths.includes('roles.member[0].dataScope.partnerUserId'), `expected an issue on partnerUserId, got ${JSON.stringify(paths)}`);
+  assert.ok(!paths.includes('roles.member[0].dataScope.*'), `'*' must not be flagged, got ${JSON.stringify(paths)}`);
 });

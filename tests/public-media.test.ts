@@ -84,7 +84,7 @@ const listing = (fields: unknown[], extra: Record<string, unknown> = {}) => ({
   name: 'demo', version: '1.0.0', description: 'demo blueprint', contextId: 'mcp',
   schemas: [
     { typeName: 'photo', displayName: 'Photo', fields: [], ...media },
-    { typeName: 'listing', displayName: 'Listing', fields: [{ fieldId: 'title', fieldType: 'string' }, ...fields], publicView: { mode: 'record', ownedBy: ['userId'] }, ...extra },
+    { typeName: 'listing', displayName: 'Listing', fields: [{ fieldId: 'title', fieldType: 'string' }, ...fields], erasedWith: ['userId'], publicView: { mode: 'record' }, ...extra },
   ],
   accessProfile: { allowedActions: ['records:r'] },
   servicePrincipal: { externalId: 'demo-sp', displayName: 'Demo SP' },

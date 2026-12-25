@@ -60,7 +60,7 @@ test('storageProfile is declarable; record-mode public view with LARGE_PAYLOAD i
     assert.equal(parseBlueprint(bp({}, { storageProfile })).schemas[0].storageProfile, storageProfile);
   }
   assert.ok(issues(bp({}, { storageProfile: 'COLD' })).length > 0);
-  const view = { mode: 'record', ownedBy: ['userId'] };
-  assert.ok(issues(bp({}, { storageProfile: 'LARGE_PAYLOAD', publicView: view })).some((i) => /cannot be combined with storageProfile LARGE_PAYLOAD/.test(i)));
-  assert.deepEqual(issues(bp({}, { storageProfile: 'LARGE_PAYLOAD', publicView: { fields: ['title'], ownedBy: ['userId'] } })), [], 'projection mode is fine');
+  const view = { mode: 'record' };
+  assert.ok(issues(bp({}, { storageProfile: 'LARGE_PAYLOAD', erasedWith: ['userId'], publicView: view })).some((i) => /cannot be combined with storageProfile LARGE_PAYLOAD/.test(i)));
+  assert.deepEqual(issues(bp({}, { storageProfile: 'LARGE_PAYLOAD', erasedWith: ['userId'], publicView: { fields: ['title'] } })), [], 'projection mode is fine');
 });

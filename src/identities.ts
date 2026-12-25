@@ -93,7 +93,7 @@ export async function resolveBlueprintIdentities(raw: unknown, resolve: Identity
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
   const { identities: rawIdentities, ...body } = raw as Record<string, unknown> & { identities?: unknown };
 
-  // No block + no references → nothing to do (back-compat with non-identity blueprints).
+  // No block + no references → nothing to do.
   const refs = collectIdentityReferences(body);
   if (rawIdentities === undefined && refs.length === 0) return raw;
 

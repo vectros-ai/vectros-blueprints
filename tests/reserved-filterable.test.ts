@@ -85,6 +85,30 @@ test('the sets are PER SURFACE, never the union', () => {
   }
 });
 
+test('textSource, ocrConfidence and ocrLowConfidenceWordRatio are reserved on a document schema only', () => {
+  // The platform reserves these names for the text-provenance metadata it sets on documents, so a
+  // filterable field of any of them is a 400 on a document-bound schema and free everywhere else.
+  for (const name of ['textSource', 'ocrConfidence', 'ocrLowConfidenceWordRatio']) {
+    for (const surfaces of [['document'], ['record', 'document']]) {
+      assert.deepEqual(
+        issuePaths(withSchema({ typeName: 't', displayName: 'T', allowedSurfaces: surfaces, fields: [field(name)] })),
+        ['schemas[0].fields[0].filterable'],
+        `filterable '${name}' must be rejected on ${surfaces.join('+')}`,
+      );
+    }
+    assert.deepEqual(
+      issuePaths(withSchema({ typeName: 't', displayName: 'T', allowedSurfaces: ['record'], fields: [field(name)] })),
+      [],
+      `filterable '${name}' must be allowed on a record-only schema`,
+    );
+    assert.deepEqual(
+      issuePaths(withSchema({ typeName: 't', displayName: 'T', allowedSurfaces: ['document'], fields: [field(name, false)] })),
+      [],
+      `a non-filterable '${name}' never reaches the index`,
+    );
+  }
+});
+
 test('an entity-only schema reserves NOTHING — identity models are not index-backed', () => {
   // `entity` is the only identity surface a blueprint may declare: a separate, pre-existing lint
   // forbids `user` outright (account-global, needs a root key no blueprint credential holds), so

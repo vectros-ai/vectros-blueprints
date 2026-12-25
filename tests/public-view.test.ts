@@ -6,7 +6,20 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseBlueprint, BlueprintValidationError } from '../src/types.js';
 
+/**
+ * The fixtures name a public type's owners inside its view (`publicView: { ownedBy: [...] }`) for brevity; this lifts them to
+ * the schema's `erasedWith`, where a blueprint declares them. {@link withSchemaAsWritten} keeps the schema exactly as given.
+ */
 function withSchema(schema: Record<string, unknown>): unknown {
+  const pv = schema.publicView;
+  if (pv && typeof pv === 'object' && 'ownedBy' in pv) {
+    const { ownedBy, ...view } = pv as Record<string, unknown>;
+    return withSchemaAsWritten({ ...schema, erasedWith: ownedBy, publicView: view });
+  }
+  return withSchemaAsWritten(schema);
+}
+
+function withSchemaAsWritten(schema: Record<string, unknown>): unknown {
   return {
     name: 'demo',
     version: '1.0.0',
@@ -39,20 +52,25 @@ function issues(input: unknown): string[] {
   }
 }
 
-test('publicView: record mode with ownedBy parses, and is kept as written', () => {
-  const bp = parseBlueprint(withSchema({ publicView: { mode: 'record', ownedBy: ['scope:org'] } }));
-  assert.deepEqual(bp.schemas[0].publicView, { mode: 'record', ownedBy: ['scope:org'] });
+test('publicView: record mode with erasedWith parses, and is kept as written', () => {
+  const bp = parseBlueprint(withSchemaAsWritten({ erasedWith: ['scope:org'], publicView: { mode: 'record' } }));
+  assert.deepEqual(bp.schemas[0].publicView, { mode: 'record' });
+  assert.deepEqual(bp.schemas[0].erasedWith, ['scope:org']);
+});
+
+test('publicView.ownedBy, the old spelling, is refused with where it went; there is no translation', () => {
+  const found = issues(withSchemaAsWritten({ erasedWith: ['scope:org'], publicView: { mode: 'record', ownedBy: ['scope:org'] } }));
+  assert.ok(found.some((i) => i.includes('publicView.ownedBy is replaced by erasedWith')), found.join('\n'));
 });
 
 test('publicView: projection mode with fields, publishWhen and search parses', () => {
   const pv = {
     mode: 'projection',
     fields: ['title'],
-    ownedBy: ['userId', 'scope:org'],
     publishWhen: { field: 'state', in: ['open', 'featured'] },
     search: ['text'],
   };
-  assert.deepEqual(parseBlueprint(withSchema({ publicView: pv })).schemas[0].publicView, pv);
+  assert.deepEqual(parseBlueprint(withSchemaAsWritten({ erasedWith: ['userId', 'scope:org'], publicView: pv })).schemas[0].publicView, pv);
 });
 
 test('publicView: null (an explicit removal) parses; omitted stays undefined', () => {
@@ -90,8 +108,8 @@ test('publicView: an unknown key is refused, as the platform refuses it', () => 
   );
 });
 
-test('publicView.ownedBy: required, each entry userId or scope:<namespace>, no repeats, at most two scopes', () => {
-  assert.ok(issues(withSchema({ publicView: { mode: 'record' } })).length > 0, 'ownedBy is required');
+test('erasedWith: required with publicView, each entry userId or scope:<namespace>, no repeats, at most two scopes', () => {
+  assert.ok(issues(withSchema({ publicView: { mode: 'record' } })).some((i) => i.includes('declares erasedWith')), 'required with a view');
   assert.ok(issues(withSchema({ publicView: { mode: 'record', ownedBy: ['org'] } })).some((i) => i.includes("'userId' or 'scope:")));
   assert.ok(issues(withSchema({ publicView: { mode: 'record', ownedBy: ['scope:org', 'scope:org'] } })).some((i) => i.includes('twice')));
   assert.ok(
@@ -133,7 +151,7 @@ test('publicView: refused on a customization (basedOn), which uses its base', ()
   );
 });
 
-test('publicView.ownedBy accepts a namespace with an underscore (the platform grammar)', () => {
+test('erasedWith accepts a namespace with an underscore (the platform grammar)', () => {
   assert.deepEqual(issues(withSchema({ publicView: { mode: 'record', ownedBy: ['scope:org_unit'] } })), []);
 });
 
@@ -160,7 +178,7 @@ test('publicView: windowState (read-only) is accepted, so a view copied from a r
     windowState: { status: 'unavailable', stoppedAtLimit: true } } })), []);
 });
 
-test('publicView offline limits at their edges: values, fields, ownedBy, search, mode', () => {
+test('publicView offline limits at their edges: values, fields, erasedWith, search, mode', () => {
   const rec = { mode: 'record', ownedBy: ['scope:org'] };
   const pw = (values: unknown[], fieldType = 'string') =>
     withSchema({
@@ -353,4 +371,24 @@ test('publishWhen: each value has the field type, and an enum value is one of en
   );
   assert.ok(en.some((m) => /in\[1\]: .*and each one of the field's enumValues/.test(m)), en.join('\n'));
   assert.equal(en.length, 1, 'only the non-member is refused');
+});
+
+test('erasedWith: declarable without publicView on a record or document type, never on a customization', () => {
+  assert.deepEqual(issues(withSchemaAsWritten({ erasedWith: ['userId'] })), []);
+  assert.deepEqual(issues(withSchemaAsWritten({ allowedSurfaces: ['document'], erasedWith: ['userId', 'scope:org'] })), []);
+  assert.ok(
+    issues(withSchemaAsWritten({ basedOn: 'listing-base', scopes: ['org:acme'], erasedWith: ['userId'] })).some((i) =>
+      i.includes('erasedWith is declared on a base schema only'),
+    ),
+  );
+  assert.ok(issues(withSchemaAsWritten({ erasedWith: [] })).length > 0, 'an empty list declares nothing: leave the key out');
+  for (const surfaces of [['entity'], ['user']]) {
+    assert.ok(
+      issues(withSchemaAsWritten({ allowedSurfaces: surfaces, erasedWith: ['userId'] })).some((i) => i.includes("must include 'record' or 'document'")),
+      `refused on ${surfaces[0]}`,
+    );
+  }
+  assert.ok(issues(withSchemaAsWritten({ erasedWith: ['userId', 'scope:a1', 'scope:b1', 'scope:c1'] })).length > 0, 'four entries');
+  assert.ok(issues(withSchemaAsWritten({ erasedWith: ['scope:a1', 'scope:b1', 'scope:c1'] })).some((i) => i.includes('at most 2 scope namespaces')));
+  assert.deepEqual(issues(withSchemaAsWritten({ erasedWith: null })), [], 'null removes it');
 });

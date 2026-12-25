@@ -16,6 +16,7 @@
  */
 import { z } from 'zod';
 import { inputSchemaIssue } from './script-input-schema.js';
+import { CONNECTOR_CUSTOM_TOOL_PREFIX, CONNECTOR_TOOL_NAMES } from './connector-tools.js';
 
 // AppContext contextId rule mirrors the backend (3-31 chars, starts with a
 // lowercase letter, then lowercase letters/digits/dashes).
@@ -104,8 +105,7 @@ const FORGERY_CHARS_GLOBAL_RE = new RegExp(FORGERY_CHARS_RE.source, 'gu');
  * always leaves exactly ONE trailing `\n` on the parsed value, which `FORGERY_CHARS_RE` rejects
  * as a C0 control indistinguishable from an embedded forgery newline. `description`-shaped
  * fields (a schema's, a field's, a script's `declaredInputContract`/`source`, …) are exactly
- * this class — a real multi-line blueprint description authored this way broke this validator
- * (the top-level `description`) before the wrap was removed from that field. A "just strip a
+ * this class. A "just strip a
  * trailing newline first" fix is NOT safe in general:
  * this wrapper is a schema-level primitive with no visibility into where its value ends up
  * rendered — a trailing newline is harmless only when the value is the LAST thing on its own
@@ -230,7 +230,7 @@ const ValidationRulesSchema = z
 
 // Per-field render hints — authored field-by-field for readability; the loader
 // pivots them into the schema-level `renderHints` map keyed by fieldId that the
-// platform `SchemaRequest.renderHints` (RenderHintDef) expects.
+// platform `SchemaRequest.renderHints` expects.
 const RenderHintsSchema = z
   .object({
     label: z.string().optional(),
@@ -294,25 +294,153 @@ export const FIELD_TYPES = [
   'string', 'number', 'boolean', 'date', 'instant', 'enum', 'array', 'object', 'reference', 'geo', 'asset', 'assets',
 ] as const;
 
+// The `T[]` spellings of an array field: `string[]` is `fieldType: array` with `itemType: string`, and
+// the platform stores and returns the `array` form. Exact and lowercase, like every other field type.
+export const ARRAY_ITEM_TYPES = ['string', 'number', 'boolean', 'date', 'instant', 'object'] as const;
+export function arrayAliasItemType(fieldType: string): string | undefined {
+  if (!fieldType.endsWith('[]')) return undefined;
+  const t = fieldType.slice(0, -2);
+  return (ARRAY_ITEM_TYPES as readonly string[]).includes(t) ? t : undefined;
+}
+
+// The field names a record's or document's payload cannot use: the platform keeps them for ownership and identity and refuses
+// them as payload keys, so a field with one of these names on a record or document schema could never be written. Refused as
+// a top-level fieldId there.
+export const RESERVED_FIELD_NAMES = ['partnerUserId', 'userId', 'scopes', 'externalId'] as const;
+const RESERVED_FIELD_NAME_SET: ReadonlySet<string> = new Set(RESERVED_FIELD_NAMES);
+
+/**
+ * The field-name prefix the platform keeps for its own fields: a field, nested field or lookup whose
+ * name starts with it, in any letter case, is refused when a schema adds it, and a payload key when a write adds it. Exported
+ * for tools: like {@link RESERVED_FIELD_NAMES}, the parser does not refuse it, so a blueprint that declares one still loads (a
+ * teardown of a context provisioned from it keeps working); the CLI's lint refuses it before anything is created.
+ */
+export const RESERVED_FIELD_NAME_PREFIX = 'vectros';
+/** Whether `name` starts with {@link RESERVED_FIELD_NAME_PREFIX}, in any letter case. */
+export function hasReservedPlatformPrefix(name: string): boolean {
+  return name.slice(0, RESERVED_FIELD_NAME_PREFIX.length).toLowerCase() === RESERVED_FIELD_NAME_PREFIX;
+}
+
+// Typed fields inside an `object` field, or inside each element of an `array` field with `itemType: object`. Nothing inside a value is indexed, masked or resolved, so a nested field declares its type and value rules only.
+export const MAX_NESTED_FIELD_DEPTH = 4;
+export const MAX_NESTED_FIELDS_PER_FIELD = 100;
+/** The types a field inside an object can have: nothing inside a value is indexed, so no reference, geo or image types. */
+export const NESTED_FIELD_TYPES = ['string', 'number', 'boolean', 'date', 'instant', 'enum', 'object', 'array'] as const;
+/** The types only a top-level field can have; any other type unknown to this package is left to the platform to decide. */
+const TOP_LEVEL_ONLY_FIELD_TYPES: ReadonlySet<string> = new Set(['reference', 'geo', 'asset', 'assets']);
+/** A field or type name: 1 to 64 letters, digits, underscores or hyphens. */
+const NESTED_FIELD_ID = /^[A-Za-z0-9_-]{1,64}$/;
+// The properties only a top-level field can carry. Accepted by the parser so the refusal can name them; refused below.
+const TOP_LEVEL_ONLY_FIELD_PROPERTIES = [
+  'searchable', 'filterable', 'sensitive', 'inline', 'targetTypeName', 'targetField', 'targetSurface', 'cardinality',
+  'documentTypes', 'geocode',
+] as const;
+export interface BlueprintNestedFieldDef {
+  fieldId: string;
+  fieldType: string;
+  itemType?: string;
+  required?: boolean;
+  description?: string;
+  enumValues?: string[];
+  validation?: z.infer<typeof ValidationRulesSchema>;
+  fields?: BlueprintNestedFieldDef[];
+}
+const BlueprintNestedFieldDefSchema: z.ZodType<BlueprintNestedFieldDef> = z.lazy(() =>
+  z
+    .object({
+      fieldId: safeDisplayString(z.string().min(1)),
+      fieldType: z.string().min(1),
+      itemType: z.string().min(1).optional(),
+      required: z.boolean().optional(),
+      description: z.string().optional(),
+      enumValues: z.array(z.string()).optional(),
+      validation: ValidationRulesSchema.optional(),
+      fields: z.array(BlueprintNestedFieldDefSchema).optional(),
+      ...Object.fromEntries(TOP_LEVEL_ONLY_FIELD_PROPERTIES.map((k) => [k, z.unknown().optional()])),
+    })
+    .strict(),
+) as z.ZodType<BlueprintNestedFieldDef>;
+
+// The platform's rules for a field's nested `fields`, as it checks the declaration. Each issue is [path, message], the path
+// relative to the field that holds the list.
+function nestedFieldIssues(field: { fieldId: string; fieldType: string; itemType?: string; fields?: readonly unknown[] }): Array<[Array<string | number>, string]> {
+  const out: Array<[Array<string | number>, string]> = [];
+  let count = 0;
+  const walk = (holder: { fieldType: string; itemType?: string; fields?: readonly unknown[] }, name: string, path: Array<string | number>, depth: number): void => {
+    if (holder.fields === undefined) return;
+    const objectHolder = holder.fieldType === 'object' || (holder.fieldType === 'array' && holder.itemType === 'object');
+    if (!objectHolder) {
+      out.push([[...path, 'fields'], `field '${name}': fields applies only to an object field or an array field with itemType object`]);
+      return;
+    }
+    if (holder.fields.length === 0) out.push([[...path, 'fields'], `field '${name}': fields must declare at least one field, or be left out`]);
+    if (depth >= MAX_NESTED_FIELD_DEPTH) {
+      out.push([[...path, 'fields'], `field '${name}': fields can be nested at most ${MAX_NESTED_FIELD_DEPTH} levels deep`]);
+      return;
+    }
+    const seen = new Set<string>();
+    (holder.fields as BlueprintNestedFieldDef[]).forEach((child, i) => {
+      const childPath = [...path, 'fields', i];
+      const childName = `${name}.${child.fieldId}`;
+      if (!NESTED_FIELD_ID.test(child.fieldId)) {
+        out.push([[...childPath, 'fieldId'], `field '${childName}': fieldId must be 1 to 64 letters, digits, underscores or hyphens`]);
+      }
+      if (seen.has(child.fieldId)) out.push([[...childPath, 'fieldId'], `field '${childName}' is declared more than once in field '${name}'`]);
+      seen.add(child.fieldId);
+      count += 1;
+      if (count === MAX_NESTED_FIELDS_PER_FIELD + 1) {
+        out.push([childPath, `field '${field.fieldId}': at most ${MAX_NESTED_FIELDS_PER_FIELD} nested fields can be declared inside one field`]);
+      }
+      for (const k of TOP_LEVEL_ONLY_FIELD_PROPERTIES) {
+        if ((child as unknown as Record<string, unknown>)[k] !== undefined) {
+          const what = k === 'sensitive'
+            ? 'sensitive cannot be set on a nested field: a value inside another value is not masked in a response'
+            : `${k} cannot be set on a nested field`;
+          out.push([[...childPath, k], `field '${childName}': ${what}`]);
+        }
+      }
+      const rules = child.validation as { minItems?: unknown; maxItems?: unknown } | undefined;
+      if (rules !== undefined && (rules.minItems !== undefined || rules.maxItems !== undefined)) {
+        out.push([[...childPath, 'validation'], `field '${childName}': validation.minItems or validation.maxItems cannot be set on a nested field`]);
+      }
+      const childType = child.fieldType;
+      if (TOP_LEVEL_ONLY_FIELD_TYPES.has(childType)) {
+        out.push([[...childPath, 'fieldType'], `field '${childName}': a nested field's fieldType is one of ${NESTED_FIELD_TYPES.join(', ')}, not ${childType}`]);
+      }
+      const aliased = arrayAliasItemType(childType);
+      if (child.itemType !== undefined && childType !== 'array' && aliased === undefined) {
+        out.push([[...childPath, 'itemType'], `field '${childName}': itemType applies only to an array field`]);
+      }
+      if (aliased !== undefined && child.itemType !== undefined && child.itemType !== aliased) {
+        out.push([[...childPath, 'itemType'], `field '${childName}': fieldType '${childType}' sets itemType '${aliased}', but itemType is '${child.itemType}'`]);
+      }
+      walk(aliased !== undefined ? { ...child, fieldType: 'array', itemType: aliased } : child, childName, childPath, depth + 1);
+    });
+  };
+  const aliased = arrayAliasItemType(field.fieldType);
+  walk(aliased !== undefined ? { ...field, fieldType: 'array', itemType: aliased } : field, field.fieldId, [], 0);
+  return out;
+}
+
 const BlueprintFieldDefSchema = z
   .object({
     fieldId: safeDisplayString(z.string().min(1)),
     fieldType: z.string().min(1),
-    // The element type of an `array` field (the platform accepts string, number, boolean, date and instant today, and
-    // checks the value; this package checks only that it is a non-empty name on an array field). Platform 0.51.0 and later.
+    // The element type of an `array` field (the platform accepts string, number, boolean, date, instant and object, and
+    // checks the value; this package checks only that it is a non-empty name on an array field).
     itemType: z.string().min(1).optional(),
     required: z.boolean().optional(),
     searchable: z.boolean().optional(),
     filterable: z.boolean().optional(),
     enumValues: z.array(z.string()).optional(),
     description: z.string().optional(),
-    // NEW (format passthrough) — the loader stopped dropping these.
+    // Format passthrough.
     validation: ValidationRulesSchema.optional(),
     renderHints: RenderHintsSchema.optional(),
     // Marks the field as sensitive (PHI/PII): the platform redacts it from
     // logs/audit/errors AT WRITE TIME, blind-indexes it for lookups, EXCLUDES it
     // from the search index, and masks it in responses unless the token carries
-    // the `s` reveal scope for this record type (SchemaRequest.FieldDef.sensitive).
+    // the `s` reveal scope for this record type.
     // Format passthrough — the loader forwards it to createSchema. Default false.
     sensitive: z.boolean().optional(),
     // Keep this field on the RECORD ROW when the payload is stored out of line (a large record, or a
@@ -330,7 +458,7 @@ const BlueprintFieldDefSchema = z
     // Format passthrough — the loader forwards it to createSchema. Default false.
     inline: z.boolean().optional(),
     // Reference-field surface — a typed foreign-key link to another record. The
-    // platform (SchemaRequest.FieldDef) requires BOTH targetTypeName AND
+    // platform requires BOTH targetTypeName AND
     // targetSurface on a reference field; the blueprint format uses the SAME names
     // as the SDK so they forward 1:1, and the loader provisions a real reference.
     // (Write-time existence enforcement is on by default platform-side; the target
@@ -342,7 +470,7 @@ const BlueprintFieldDefSchema = z
     targetField: z.string().min(1).optional(),
     // Which surface the target lives on. REQUIRED on a reference field: the same
     // typeName can exist on more than one surface, so this disambiguates which
-    // lookup resolves the link (SchemaRequest.FieldDef.targetSurface). A fixed
+    // lookup resolves the link. A fixed
     // surface (`record`/`document`/`user`) OR an entity-backed namespace
     // (`org`/`client`, or one you registered). The value set is
     // data-driven (namespaces are tenant-defined at runtime), so this is a free
@@ -355,9 +483,22 @@ const BlueprintFieldDefSchema = z
     documentTypes: z.array(safeDisplayString(z.string())).optional(),
     // A geo field may be filled from an address: the same-schema fields holding it, in order.
     geocode: z.object({ from: z.array(z.string().min(1)) }).strict().optional(),
+    // For an `object` field, or an `array` field with `itemType: object`: the typed fields inside the value, or inside each
+    // element. Platform 1.0.0 and later.
+    fields: z.array(BlueprintNestedFieldDefSchema).optional(),
   })
   .strict()
   .superRefine((field, ctx) => {
+    nestedFieldIssues(field).forEach(([path, message]) => ctx.addIssue({ code: z.ZodIssueCode.custom, path, message }));
+    // An alias whose itemType names another type is refused by the platform.
+    const aliasItem = arrayAliasItemType(field.fieldType);
+    if (aliasItem !== undefined && field.itemType !== undefined && field.itemType !== aliasItem) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['itemType'],
+        message: `field '${field.fieldId}': fieldType '${field.fieldType}' sets itemType '${aliasItem}', but itemType is '${field.itemType}'`,
+      });
+    }
     // A geo field's own rules, as the platform checks the declaration; reference keys are refused by the reference check
     // below.
     if (field.fieldType === 'geo') {
@@ -429,10 +570,8 @@ const BlueprintFieldDefSchema = z
 // index, an exact-match sort key, an opt-in past the fast-index budget, or —
 // the composite (conjunctive) form — several fields matched together at once.
 // The loader normalizes all three to the platform's lookup definition shape.
-// safeDisplayString on every string leaf below: a schema's `lookupFields` renders raw into
-// `buildPlan`'s schema-step summary line (the `lookupNote`, alongside `fieldId`'s
-// sensitive-fields note on that same line) — a gap found after the rest of this file's
-// forgery-character pass had already shipped.
+// safeDisplayString on every string leaf below: a schema's `lookupFields` renders raw into `buildPlan`'s
+// schema-step summary line (the `lookupNote`, alongside `fieldId`'s sensitive-fields note on that same line).
 const BlueprintLookupFieldSchema = z.union([
   safeDisplayString(z.string().min(1)),
   z
@@ -453,11 +592,10 @@ const BlueprintLookupFieldSchema = z.union([
       fieldNames: z.array(safeDisplayString(z.string().min(1))).min(2).max(3).optional(),
       // Not available on a composite (`fieldNames`) lookup — checked below.
       unique: z.boolean().optional(),
-      // Opt this field into ordered range + prefix lookups (from/to/prefix) on
-      // top of exact match. Billed at the range-index rate; not valid on a
-      // sensitive field (a blind index is not orderable), and — like `unique`
-      // — not available on a composite lookup: it is an exact-match index over
-      // its fields; declare the range lookup separately. Locked at create.
+      // Opt this field into ordered range lookups (from/to, plus prefix on a string field) on top of exact
+      // match. Billed at the range-index rate; not valid on a sensitive field (a blind index is not orderable),
+      // and — like `unique` — not available on a composite lookup: it is an exact-match index over its fields;
+      // declare the range lookup separately. Locked at create.
       rangeEnabled: z.boolean().optional(),
       // Sort key for the exact-match index: 'createdAt' (default), 'lastUpdated',
       // or a declared field on this schema. Locked at create. Valid on a
@@ -571,7 +709,7 @@ export const BlueprintWritePolicySchema = z
 export type BlueprintWritePolicy = z.infer<typeof BlueprintWritePolicySchema>;
 
 // The `publicView` block of a schema: makes the type's records readable anonymously. Mirrors the
-// platform's schema `publicView` 1:1 (`mode`, `fields`, `geoPrecision`, `ownedBy`, `publishWhen`, `search`, `cacheSeconds`,
+// platform's schema `publicView` 1:1 (`mode`, `fields`, `geoPrecision`, `publishWhen`, `search`, `cacheSeconds`,
 // `purgeListsOnChange`); every other
 // key is refused here, as the platform refuses it. Checked offline: the shape and limits below, and (on the
 // schema) the surface, the ownership rule for projection mode and the fields that can never be public. The
@@ -637,11 +775,39 @@ const GeoPrecisionValueSchema = z.custom<'exact' | number>(
   (v) => v === 'exact' || (typeof v === 'number' && Number.isInteger(v) && v >= GEO_PRECISION_MIN_METRES && v <= GEO_PRECISION_MAX_METRES),
   { message: `a geoPrecision value is 'exact' or a whole number of metres from ${GEO_PRECISION_MIN_METRES} to ${GEO_PRECISION_MAX_METRES}` },
 );
+/**
+ * The issues of an `erasedWith` list: each entry `userId` or `scope:<namespace>`, no entry twice, at most two scope namespaces (the
+ * length cap of three is the array's own). The platform also checks that each namespace is registered and entity-backed.
+ */
+function erasedWithIssues(dims: readonly string[]): Array<[(string | number)[], string]> {
+  const out: Array<[(string | number)[], string]> = [];
+  let scopeDims = 0;
+  const seen = new Set<string>();
+  for (const [i, dim] of dims.entries()) {
+    if (seen.has(dim)) out.push([['erasedWith', i], `erasedWith names '${dim}' twice`]);
+    seen.add(dim);
+    if (dim === 'userId') continue;
+    if (!dim.startsWith('scope:')) {
+      out.push([['erasedWith', i], `erasedWith entries are 'userId' or 'scope:<namespace>'; got '${dim}'`]);
+      continue;
+    }
+    const nsError = scopeNamespaceGrammarError(dim.slice('scope:'.length));
+    if (nsError !== null) {
+      out.push([['erasedWith', i], `erasedWith: ${nsError}`]);
+      continue;
+    }
+    scopeDims++;
+  }
+  if (scopeDims > MAX_SCOPE_DIMENSIONS) out.push([['erasedWith'], `erasedWith names at most ${MAX_SCOPE_DIMENSIONS} scope namespaces`]);
+  return out;
+}
+
 const BlueprintPublicViewSchema = z
   .object({
     mode: z.enum(['record', 'projection']).optional(),
     fields: z.array(safeDisplayString(z.string().min(1))).min(1).max(50).optional(),
-    ownedBy: z.array(safeDisplayString(z.string().min(1))).min(1).max(3),
+    // Replaced by the schema's top-level `erasedWith`: accepted by the parser only so the refusal below can say where it went.
+    ownedBy: z.unknown().optional(),
     publishWhen: z
       .object({
         field: safeDisplayString(z.string().min(1)),
@@ -701,34 +867,11 @@ const BlueprintPublicViewSchema = z
         message: "publicView mode 'record' serves every field as stored, a geo field exactly; omit 'geoPrecision'",
       });
     }
-    let scopeDims = 0;
-    const seen = new Set<string>();
-    for (const [i, dim] of pv.ownedBy.entries()) {
-      if (seen.has(dim)) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ownedBy', i], message: `publicView.ownedBy names '${dim}' twice` });
-      }
-      seen.add(dim);
-      if (dim === 'userId') continue;
-      if (!dim.startsWith('scope:')) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['ownedBy', i],
-          message: `publicView.ownedBy entries are 'userId' or 'scope:<namespace>'; got '${dim}'`,
-        });
-        continue;
-      }
-      const nsError = scopeNamespaceGrammarError(dim.slice('scope:'.length));
-      if (nsError !== null) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ownedBy', i], message: `publicView.ownedBy: ${nsError}` });
-        continue;
-      }
-      scopeDims++;
-    }
-    if (scopeDims > MAX_SCOPE_DIMENSIONS) {
+    if (pv.ownedBy !== undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['ownedBy'],
-        message: `publicView.ownedBy names at most ${MAX_SCOPE_DIMENSIONS} scope namespaces`,
+        message: 'publicView.ownedBy is replaced by erasedWith, a key of the schema itself: move the list there',
       });
     }
     if (pv.fields && new Set(pv.fields).size !== pv.fields.length) {
@@ -804,7 +947,7 @@ function publicMediaSchemaIssues(schema: {
 }
 
 // The schema-level rules of a public view that a blueprint shows by itself (the platform's own, checked again there).
-const PUBLIC_FIELD_RESERVED_NAMES: ReadonlySet<string> = new Set(['partnerUserId', 'userId', 'scopes', 'externalId']);
+const PUBLIC_FIELD_RESERVED_NAMES: ReadonlySet<string> = RESERVED_FIELD_NAME_SET;
 const MAX_PROJECTION_TYPE_NAME = 64 - 'pv_'.length;
 function publicViewSchemaIssues(schema: {
   typeName: string;
@@ -912,7 +1055,7 @@ function schemaDeclarationIssues(schema: {
   schema.fields.forEach((f, i) => {
     if (notIdentifier(f.fieldId)) out.push([['fields', i, 'fieldId'], badName('fieldId', f.fieldId)]);
     const special = f.fieldType === 'geo' || f.fieldType === 'asset' || f.fieldType === 'assets';
-    if (f.itemType !== undefined && f.fieldType !== 'array') out.push([['fields', i, 'itemType'], `field '${f.fieldId}': itemType applies only to an array field`]);
+    if (f.itemType !== undefined && f.fieldType !== 'array' && arrayAliasItemType(f.fieldType) === undefined) out.push([['fields', i, 'itemType'], `field '${f.fieldId}': itemType applies only to an array field`]);
     if (!special && f.sensitive === true && f.searchable === true) {
       out.push([['fields', i], `field '${f.fieldId}' cannot be both sensitive and searchable`]);
     }
@@ -939,8 +1082,8 @@ function schemaDeclarationIssues(schema: {
       const target = byId.get(sortBy);
       if (target?.sensitive === true) {
         out.push([['lookupFields', i, 'sortBy'], `sortBy cannot be '${sortBy}': it is a sensitive field`]);
-      } else if (target?.fieldType === 'array' || target?.fieldType === 'object') {
-        out.push([['lookupFields', i, 'sortBy'], `sortBy cannot be '${sortBy}': an ${target.fieldType} field has no order to sort by`]);
+      } else if (target !== undefined && (target.fieldType === 'array' || target.fieldType === 'object' || arrayAliasItemType(target.fieldType) !== undefined)) {
+        out.push([['lookupFields', i, 'sortBy'], `sortBy cannot be '${sortBy}': ${target.fieldType === 'object' ? 'an object' : 'an array'} field has no order to sort by`]);
       }
     }
     if (lf.rangeEnabled === true && legs.length === 1 && byId.get(legs[0])?.sensitive === true) {
@@ -1029,13 +1172,9 @@ function publicSearchIssues(schema: {
 
 const BlueprintSchemaSchema = z
   .object({
-    // safeDisplayString: buildPlan's schema step renders this raw into a single summary
-    // line (`schema '${s.typeName}' (...)`) — a gap found after the rest of this file's
-    // forgery-character pass had already shipped, the same "unconstrained free-text field
-    // reaches a rendered plan line" shape as issuer/allowedActions/etc. `displayName`
-    // here is NOT wrapped: unlike
-    // servicePrincipal's own displayName, this one is never interpolated into a rendered
-    // summary anywhere in loader.ts today (only forwarded to the schema-upsert payload).
+    // safeDisplayString: buildPlan's schema step renders this raw into a single summary line (`schema
+    // '${s.typeName}' (...)`). `displayName` here is NOT wrapped: it is only forwarded to the schema-upsert
+    // payload, never interpolated into a rendered summary.
     typeName: safeDisplayString(z.string().min(1)),
     displayName: z.string().min(1),
     description: z.string().optional(),
@@ -1062,28 +1201,35 @@ const BlueprintSchemaSchema = z
     // A value SHORTER than the type's current one (or than what a new type would inherit) can be set only by the account owner:
     // the apply fails on that schema with errorCode RECOVERY_WINDOW_OWNER_ONLY, and the owner sets it in the developer portal.
     recoveryWindowDays: z.union([z.literal(0), z.literal(35), z.literal(90), z.literal(180), z.literal(365)]).optional(),
+    // true leaves this type's records and documents out of a person's data export (the account's export of one person). The
+    // account owner can still include them in one export they request. Setting or clearing it needs the platform's
+    // provisioning capability, so the apply writes it in a separate step under the bootstrap credential pinned to this app
+    // context, never under the context's own credential. That credential may change this one setting and nothing else; in the
+    // default app context the apply reports the difference instead (the account's root API key can set it). A customization
+    // (basedOn) is left out when its base is, whatever it declares. Sent only when declared; a later
+    // apply that leaves it out keeps the stored value.
+    excludeFromPersonExport: z.boolean().optional(),
+    // `true` to start a backfill of the type's existing records when `apply` changes the schema in a way that leaves them
+    // owing one. Default `false`. `vectros blueprint apply --backfill` does the same for every schema, and `--no-backfill`
+    // starts none whatever this says. Each record a backfill changes is charged once.
+    backfill: z.boolean().optional(),
     fields: z.array(BlueprintFieldDefSchema).default([]),
     lookupFields: z.array(BlueprintLookupFieldSchema).max(10).optional(),
-    // Which typed surfaces may bind this schema. REQUIRED + non-empty on
-    // the platform `SchemaRequest` (0.23+); the loader defaults it to ['record']
-    // when a blueprint omits it (blueprints provision record types + seed records).
-    // The org/client bind surfaces fold into the single `entity`
-    // surface — a schema binds to entities of ANY namespace via `entity` plus the
-    // entity's own `schemaId` (the namespace is the entity's, not the schema's).
+    // Which typed surfaces may bind this schema. REQUIRED + non-empty on the platform `SchemaRequest`; the
+    // loader defaults it to ['record'] when a blueprint omits it (blueprints provision record types + seed
+    // records). A schema binds to entities of ANY namespace via the single `entity` surface plus the entity's
+    // own `schemaId` (the namespace is the entity's, not the schema's).
     allowedSurfaces: z.array(z.enum(['record', 'document', 'user', 'entity'])).min(1).optional(),
-    // NEW (format passthrough) — mirror the platform `SchemaRequest` shape 1:1.
+    // Format passthrough — mirrors the platform `SchemaRequest` shape 1:1.
     capabilities: BlueprintCapabilitiesSchema.optional(),
     // Whether the schema is active; inactive schemas reject new record creation.
     active: z.boolean().optional(),
-    // Schema-level ownership defaults, matching `SchemaRequest`: the principal
-    // `userId` plus `scopes` — namespaced parent edges as `<namespace>:<value>`
-    // (`org:...`, `client:...`, or a namespace you registered), at most two
-    // namespaces. The flat `orgId`/`clientId` fields fold into `scopes`. Each
-    // entry's namespace + value are validated below
-    // (`lintNamespacedScopeArrays`) — this `.max(MAX_SCOPE_DIMENSIONS)` is
-    // only the shape-level cap, not the grammar check.
-    // With a scoped token these must be consistent with the profile's dataScope
-    // (the lints here check each entry's grammar only, not that consistency).
+    // Schema-level ownership defaults, matching `SchemaRequest`: the principal `userId` plus `scopes` —
+    // namespaced parent edges as `<namespace>:<value>` (`org:...`, `client:...`, or a namespace you registered),
+    // at most two namespaces. Each entry's namespace + value are validated below (`lintNamespacedScopeArrays`) —
+    // this `.max(MAX_SCOPE_DIMENSIONS)` is only the shape-level cap, not the grammar check. With a scoped token
+    // these must be consistent with the profile's dataScope (the lints here check each entry's grammar only, not
+    // that consistency).
     userId: z.string().min(1).optional(),
     scopes: z.array(z.string().min(1)).max(MAX_SCOPE_DIMENSIONS).optional(),
     // The id of an existing schema this one is a CUSTOMIZATION of, when a schema
@@ -1093,26 +1239,27 @@ const BlueprintSchemaSchema = z
     // hop); immutable once set. Mirrors the `basedOn` field on the platform's
     // schema-create request.
     basedOn: z.string().min(1).optional(),
-    // ADVISORY ONLY — not sent to the platform, never runtime-enforced. The
-    // ownership dimensions this schema's records are typically scoped by
-    // (e.g. ['org', 'client']), declared so the CLI's blueprint lint can warn
-    // when a role clause grants r/u/d on this type but its `dataScope` names
-    // only SOME of these dims — a schema author's easiest way to leave a
-    // dimension unintentionally unconstrained, since reads (unlike creates)
-    // never require full-dimension `dataScope` coverage — this helps an
-    // author NOTICE that read/write asymmetry, not change it; the asymmetry
-    // itself is a ratified, deliberate platform behavior.
+    // ADVISORY ONLY — not sent to the platform, never runtime-enforced. The ownership dimensions this schema's
+    // records are typically scoped by (e.g. ['org', 'client']), declared so the CLI's blueprint lint can warn
+    // when a role clause grants r/u/d on this type but its `dataScope` names only SOME of these dims. Reads
+    // (unlike creates) never require full-dimension `dataScope` coverage, so an omitted dimension is easy to
+    // leave unconstrained by accident; this helps an author NOTICE that, not change it.
     // Same grammar as a `dataScope` key with the `scope:` prefix stripped:
     // a bare namespace name, or 'userId' for the principal dimension.
     // Structural-only here (validated below by `lintExpectedScopeDims`); the
     // cross-referencing lint against role clauses lives in `packages/cli`.
     expectedScopeDims: z.array(z.string().min(1)).max(MAX_SCOPE_DIMENSIONS).optional(),
     // Makes this type's records public (anonymous read). Declared on a base schema only (never with
-    // `basedOn`). Applying it needs the account's public access switched on (developer portal API) and a
+    // `basedOn`). Applying it needs the account's public access switched on (in the developer portal) and a
     // credential holding the `public-publish` capability for the schema's ownership. Omitting it on a
     // re-apply leaves a stored public view unchanged; `null` removes it.
     // `.nullable()`, not a union with null: a union reports a refused view as a bare 'Invalid input', hiding the reason.
     publicView: BlueprintPublicViewSchema.nullable().optional(),
+    // The ownership dimensions a record or typed document of this type is erased with (`userId` and/or `scope:<namespace>`):
+    // erasing the subject of any one of them deletes the row, even co-owned. Declared on a base schema only. A schema that declares
+    // `publicView` declares it too, on every apply (the view and whose erasure removes its records are read together); without a view,
+    // omitting it on a re-apply leaves the stored value unchanged, and `null` removes it.
+    erasedWith: z.array(safeDisplayString(z.string().min(1))).min(1).max(3).nullable().optional(),
     // A write fence (see BlueprintWritePolicySchema). Declared on a base schema whose allowedSurfaces is exactly ['record'].
     // Omitting it on a re-apply leaves a stored fence unchanged; `null` lifts it. Widening a fence (lifting it, admitting
     // another script, path or trigger, or changing a script's code) needs the `write-policy-declare` capability, which the
@@ -1204,6 +1351,24 @@ const BlueprintSchemaSchema = z
           message: `schema '${schema.typeName}': writePolicy requires allowedSurfaces to be exactly ['record']` });
       }
     }
+    if (schema.erasedWith) {
+      erasedWithIssues(schema.erasedWith).forEach(([path, message]) =>
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `schema '${schema.typeName}': ${message}` }),
+      );
+      const surfaces = schema.allowedSurfaces ?? ['record'];
+      if (schema.basedOn !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['erasedWith'],
+          message: `schema '${schema.typeName}': erasedWith is declared on a base schema only; a customization (basedOn) follows its base's` });
+      }
+      if (!surfaces.includes('record') && !surfaces.includes('document')) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['erasedWith'],
+          message: `schema '${schema.typeName}': erasedWith applies to records and typed documents, so allowedSurfaces must include 'record' or 'document'` });
+      }
+    }
+    if (schema.publicView && !schema.erasedWith && schema.basedOn === undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['erasedWith'],
+        message: `schema '${schema.typeName}': a type with publicView declares erasedWith, the ownership dimensions a subject erasure removes its records by` });
+    }
     if (schema.publicView) {
       publicViewSchemaIssues(schema).forEach(([path, message]) =>
         ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `schema '${schema.typeName}': ${message}` }),
@@ -1264,19 +1429,10 @@ const BlueprintSchemaSchema = z
     }
   });
 
-// Capability-name grammar — mirrors the platform's PUBLIC grammar
-// (`Capability.NAME_PATTERN`): lowercase, kebab-case, no colon, never `'*'`.
-// This is the STRUCTURAL shape only. Deliberately NOT the closed set of
-// grantable names (e.g. `'member-lifecycle'`) — that set is a platform
-// property that moves as new capabilities ship ("a capability that cannot be
-// given a clear name gets split, or is not created" is the platform's own
-// admission test for minting one), and baking a copy of it into a published
-// package guarantees the next new entry finds a stale mirror here — the same
-// failure mode as any grammar hand-transcribed into several places with
-// nothing checking any copy against its source. The closed-set /
-// not-yet-enforced checks are the CLI scope gate's job, against the live
-// registry, at apply time — a separate package, out of scope for this format
-// layer.
+// Capability-name grammar — mirrors the platform's: lowercase, kebab-case, no colon, never `'*'`. This is the
+// STRUCTURAL shape only, deliberately NOT the closed set of grantable names (e.g. `'member-lifecycle'`): that
+// set grows as new capabilities ship, and a copy in a published package would go stale. The closed-set check is
+// the CLI scope gate's job, at apply time.
 const CAPABILITY_NAME_RE = /^[a-z][a-z0-9-]*$/;
 
 /**
@@ -1294,10 +1450,9 @@ const CAPABILITY_NAME_RE = /^[a-z][a-z0-9-]*$/;
  * the capability being granted: whether an unrecognized or not-yet-grantable
  * name is actually rejected depends entirely on whether the CLIENT consuming
  * this package reads `capabilities` at all and checks it against the live
- * platform registry before minting anything. A client that does not (yet)
- * read this field will silently ignore a declared grant, with no error at
- * any layer — do not assume `capabilities` has any effect until you have
- * confirmed your client's own release notes say it does.
+ * platform registry before minting anything. The Vectros CLI does
+ * both. A client that does not read this field silently ignores a declared
+ * grant, with no error at any layer.
  */
 const GrantedCapabilitiesSchema = z
   .array(z.string().min(1))
@@ -1396,10 +1551,8 @@ const BlueprintAccessProfileSchema = z
     // Validated structurally here; the SCOPE GATE (in @vectros-ai/cli) is
     // what enforces the data-plane-only security boundary.
     //
-    // Optional now: mutually exclusive with `roleIds` below (the
-    // `.superRefine` on this schema enforces the XOR, mirroring the platform's
-    // own access-profile scopes/role-composition XOR check). Exactly one of
-    // the two authors this profile's grant.
+    // Optional: mutually exclusive with `roleIds` below (the `.superRefine` on this schema enforces the XOR,
+    // mirroring the platform's own check). Exactly one of the two authors this profile's grant.
     allowedActions: z.array(safeDisplayString(z.string().min(1))).min(1).optional(),
     // Additive role composition: this profile's effective grant is
     // each named role's own clauses, concatenated in the order listed, instead of
@@ -1415,34 +1568,20 @@ const BlueprintAccessProfileSchema = z
     // every profile referencing it picks them up uniformly (mirrors how
     // `assumable` already works for a `roleId`-referencing profile).
     roleIds: z.array(z.string().min(1)).min(1).optional(),
-    // Optional ownership binding: { userId: [...], "scope:org": [...], "scope:client": [...] }.
-    // A `null` element in a value list is the documented NULL SENTINEL — it
-    // grants access to TENANT-LEVEL (owner-less) records IN ADDITION to the
-    // listed owner ids. `null` is the literal matched value: a tenant-level
-    // record has a genuinely-null ownership field, and the platform's scope
-    // matcher tests `allowedValues.contains(null)` against the tenant-level
-    // null sentinel (+ ScopeClause). Keys are `userId` (the principal) plus
-    // namespaced `scope:<ns>` scopes (`scope:org`, `scope:client`, `scope:group`,
-    // ...) — the flat `orgId`/`clientId` keys are gone. e.g.
-    // `{ "scope:org": ["org_x", null] }` = "org_x's records AND tenant-shared
-    // records". Omitting null restricts to the listed owners ONLY (the key will
-    // NOT see tenant-level/seed records). Every KEY is validated below
-    // (`lintDataScopeKeys`) — `userId` or a grammar-valid `scope:<ns>`, no
-    // other shape.
-    // safeDisplayString on the value: not currently rendered by VALUE anywhere in buildPlan
-    // (only `Object.keys(...)` of a profile's dataScope is shown today, unlike a role clause's
-    // dataScope, which `renderPlanDataScope` prints values for — the reason that sibling field
-    // WAS wrapped). Wrapped anyway for consistency with every other dataScope-shaped field in
-    // this file, and so a future preview enhancement that starts showing these values (a very
-    // plausible one, given the existing renderPlanDataScope precedent) doesn't silently reopen
-    // this exact class on a field that looks, byte-for-byte, like every other one already closed.
+    // Optional ownership binding: { userId: [...], "scope:org": [...], "scope:client": [...] }. A `null` element
+    // in a value list is the documented NULL SENTINEL — it grants access to TENANT-LEVEL (owner-less) records IN
+    // ADDITION to the listed owner ids. Keys are `userId` (the principal) plus namespaced `scope:<ns>` scopes
+    // (`scope:org`, `scope:client`, `scope:group`, ...). e.g. `{ "scope:org": ["org_x", null] }` = "org_x's
+    // records AND tenant-shared records". Omitting null restricts to the listed owners ONLY (the key will NOT
+    // see tenant-level/seed records). Every KEY is validated below (`lintDataScopeKeys`) — `userId`, `'*'` or a
+    // grammar-valid `scope:<ns>`, no other shape.
+    // safeDisplayString on the value: consistent with every other dataScope-shaped field in this file, whether
+    // or not a preview renders it by value.
     dataScope: z.record(z.string(), DataScopeValuesSchema).optional(),
-    // Optional identity overrides for the service principal's profile — scope
-    // values its key STAMPS onto everything it writes (a credential can only
-    // stamp ownership its identity carries). Keys are the namespaced `scope:<ns>`
-    // form (`scope:org`, `scope:client`, or a namespace you registered; the bare
-    // `orgId`/`clientId` keys are gone); values may be `${{ identities.* }}`
-    // tokens (substituted at apply time). e.g. `{ "scope:org": '${{ identities.team }}' }`
+    // Optional identity overrides for the service principal's profile — scope values its key STAMPS onto
+    // everything it writes (a credential can only stamp ownership its identity carries). Keys are the namespaced
+    // `scope:<ns>` form (`scope:org`, `scope:client`, or a namespace you registered); values may be `${{
+    // identities.* }}` tokens (substituted at apply time). e.g. `{ "scope:org": '${{ identities.team }}' }`
     // makes every record the service key writes org/team-owned.
     //
     // Every KEY, the ≤2-dimension cap, and every LITERAL value are validated
@@ -1450,24 +1589,10 @@ const BlueprintAccessProfileSchema = z
     // docstring); this `.min(1)` is only the shape-level "non-blank" guard on
     // the value, not the grammar check.
     identityOverrides: z.record(z.string(), z.string().min(1)).optional(),
-    // Optional capabilities granted to the blueprint's own service-principal
-    // profile. DECISION: allowed here, not role-clause-only. On the platform,
-    // an access profile's scopes are themselves a list of clauses — the exact
-    // same wire shape a role clause carries — and the loader already builds
-    // this profile as ONE such clause. Refusing `capabilities` here while
-    // allowing it on a role clause would be an asymmetry this FORMAT package
-    // has no basis to invent: nothing on the platform side distinguishes the
-    // two, and whether granting a capability to a blueprint's own service key
-    // is sound POLICY is exactly the question the CLI's scope gate exists to
-    // answer (a separate package, out of scope for this format layer) — the
-    // same posture this package already takes with `allowedActions` above.
-    //
-    // Worth naming for whoever writes that gate: this profile is a long-lived,
-    // non-human-attributable machine credential (typically stored in CI/CD
-    // secrets), not an ephemeral human session — a materially different
-    // blast-radius question from granting the same capability to a role that
-    // a person is bound to. The gate should weigh the two separately rather
-    // than reuse one policy for both.
+    // Optional capabilities granted to the blueprint's own service-principal profile. On the platform an access
+    // profile's scopes are a list of the same clauses a role carries, so the format allows `capabilities` in
+    // both places. Whether granting one to a service key is acceptable is decided by the CLI's scope gate, not
+    // by this format package.
     capabilities: GrantedCapabilitiesSchema,
     // Optional roleId allow-list on this profile's own inline clause — see
     // {@link AssignableRolesSchema}. Allowed here for the same symmetry reason `capabilities` is:
@@ -1500,10 +1625,8 @@ const BlueprintAccessProfileSchema = z
       });
       return;
     }
-    // A roleIds-composed profile has no inline clause to hang a dataScope or
-    // capability grant on — the same reason `assumable` is rejected alongside
-    // a `roleId`-referencing profile (AccessProfileRequest's own doc). Author
-    // these on the referenced Role's own clauses instead.
+    // A roleIds-composed profile has no inline clause to hang a dataScope or capability grant on. Author these
+    // on the referenced Role's own clauses instead.
     if (hasRoleIds) {
       if (ap.dataScope !== undefined) {
         ctx.addIssue({
@@ -1536,17 +1659,15 @@ const BlueprintAccessProfileSchema = z
     }
   });
 
-// A single role clause — mirrors the platform/SDK ScopeClause, now THREE-part:
-// allowedActions + optional per-clause dataScope + optional per-clause
-// capabilities (`allowed_actions` / `data_scope` / `granted_capabilities` on
-// the wire). Multi-clause roles let one role grant
-// several (action-set, data-scope, capability-set) rules at once, evaluated
-// per-clause server-side.
+// A single role clause — mirrors the platform/SDK ScopeClause: allowedActions + optional per-clause dataScope +
+// optional per-clause capabilities (`allowed_actions` / `data_scope` / `granted_capabilities` on the wire).
+// Multi-clause roles let one role grant several (action-set, data-scope, capability-set) rules at once,
+// evaluated per-clause server-side.
 // `${{ self.* }}` placeholders are legal in a clause's dataScope: they are a
 // RUNTIME sentinel the platform resolves per-principal at request time
 // — the install-time resolver leaves them literal (see inputs.ts),
 // and a top-level lint (BlueprintSchema) confines them to here. Every KEY is
-// also validated (`lintDataScopeKeys`) — `userId` or a grammar-valid
+// also validated (`lintDataScopeKeys`) — `userId`, `'*'` or a grammar-valid
 // `scope:<ns>`, no other shape, same rule as `accessProfile.dataScope` above.
 //
 // `dataScopeRef` is AUTHORING-ONLY sugar: name a
@@ -1608,29 +1729,16 @@ const BlueprintFragmentsSchema = z.record(
 // the same way a value would be, reporting the key itself in `.path`.
 const BlueprintRolesSchema = z.record(safeDisplayString(z.string().min(1)), z.array(BlueprintRoleClauseSchema).min(1));
 
-// A role-level `assumable` grant map: the
-// `POST /v1/auth/token/assume` entitlement the platform's role create/update
-// request and response already carry server-side, wired through blueprint
-// authoring here for the first time. Deliberately NARROWER than `dataScope`'s
-// grammar (`lintRoleAssumable` below, mirroring the platform's own
-// authoring-time grammar check for this field): every KEY must be a
-// `scope:<namespace>` — the principal (`userId`) can NEVER be named, unlike
-// `dataScope`, where it is the one non-namespaced key allowed — and no value
-// may be `null` (assumable has no tenant-level/owner-less reading to opt
-// into; `/assume` always requests one concrete value).
+// A role-level `assumable` grant map: the `POST /v1/auth/token/assume` entitlement of a role. Deliberately
+// NARROWER than `dataScope`'s grammar (`lintRoleAssumable` below, mirroring the platform's own authoring-time
+// check for this field): every KEY must be a `scope:<namespace>` — the principal (`userId`) can NEVER be named,
+// unlike `dataScope`, where it is the one non-namespaced key allowed — and no value may be `null` (assumable has
+// no tenant-level/owner-less reading to opt into; `/assume` always requests one concrete value).
 const BlueprintRoleAssumableSchema = z.record(z.string(), z.array(safeDisplayString(z.string().min(1))).min(1));
 
-// `roleAssumable` is a SEPARATE top-level map (roleId →
-// grant), not a field folded into a `roles[roleId]` entry. Deliberate: a
-// role's wire shape has always been a bare clause array, and `assumable` is
-// role-LEVEL (a sibling of the clause list on `RoleRequest`, per that DTO's
-// own doc), not a clause field — folding it in would force `roles[roleId]`
-// into a `{ clauses, assumable }` object for every author and every existing
-// TypeScript consumer indexing it directly, a real breaking change for a
-// feature meant to be purely additive (mirrors `dataScopeRef`'s own
-// top-level-map-plus-reference shape, just keyed by roleId instead of a
-// fragment name — `lintRoleAssumable` below is this field's twin of
-// `lintDataScopeRefs`, checking every key names a DECLARED role).
+// `roleAssumable` is a SEPARATE top-level map (roleId → grant), not a field folded into a `roles[roleId]` entry:
+// `roles[roleId]` is a bare clause array, and `assumable` is role-LEVEL, not a clause field. `lintRoleAssumable`
+// below checks that every key names a DECLARED role.
 const BlueprintRoleAssumableMapSchema = z.record(z.string(), BlueprintRoleAssumableSchema);
 
 // The blueprint-authoring surface for an async trigger rule: "when a schema record fires this
@@ -1642,7 +1750,7 @@ const BlueprintRoleAssumableMapSchema = z.record(z.string(), BlueprintRoleAssuma
 // platform-assigned id, the same self-reference pattern `seed[].typeName` already uses
 // (`lintTriggerFiringSourceSchemas` below resolves it against this SAME blueprint's `schemas`; the
 // CLI loader resolves the name to a schemaId at apply time, mirroring how a schema reference already
-// works — see `TriggerRuleRequest.FiringSourceRequest` server-side, which takes the resolved id).
+// works; the API takes the resolved id).
 const BlueprintTriggerFiringSourceSchema = z
   .object({
     schemaName: z.string().min(1),
@@ -1677,11 +1785,9 @@ const BlueprintTriggerScriptRefSchema = z
     }
   });
 
-// A trigger's operation manifest — declared and shape-validated here, and ENFORCED AT EXECUTION by
-// the platform: a host-object verb outside the manifest is refused even where the grant would permit
-// it, and the execution is recorded as a manifest violation. (This comment said "NOT ENFORCED until
-// a dispatcher exists" while that was true; dispatch and manifest enforcement both ship as of the
-// release that made triggers fire.)
+// A trigger's operation manifest — declared and shape-validated here, and ENFORCED AT EXECUTION by the platform:
+// a host-object verb outside the manifest is refused even where the grant would permit it, and the execution is
+// recorded as a manifest violation.
 //
 // SHAPE-only validation here, the same posture `capabilities` (GrantedCapabilitiesSchema, above)
 // already takes in this package: this FORMAT package does not hold the platform's live host-object
@@ -1793,11 +1899,9 @@ const BlueprintTriggersSchema = z.record(safeDisplayString(z.string().min(1)), B
 // trigger merely NAMES.
 // ---------------------------------------------------------------------------
 //
-// A trigger's `scriptRef` is a pure reference: it names a script that must already exist in the
-// target context, and the platform validates that AT DECLARE TIME (a rule naming a script with no
-// versions is refused with a 400). Without this block a blueprint could name a script it had no way
-// to ship, so the documented adoption flow broke in the middle — declare the rule here, drop to the
-// raw API to create the script it runs, come back.
+// A trigger's `scriptRef` is a pure reference: it names a script that must already exist in the target context,
+// and the platform validates that AT DECLARE TIME (a rule naming a script with no versions is refused with a
+// 400). This block lets a blueprint ship the scripts its rules name.
 //
 // WHAT AN ENTRY DECLARES, AND WHAT IT DELIBERATELY DOES NOT. A script is versioned and IMMUTABLE per
 // version: the platform assigns `scriptVersion` itself, auto-incrementing from 1 on every push, and
@@ -1826,10 +1930,11 @@ const BlueprintScriptEntrySchema = z
     /**
      * The script's source text, shipped verbatim.
      *
-     * NOTHING PARSES THIS — not this package, and not the platform, which stores it as-is. A syntax
-     * error is therefore invisible until the version first RUNS, where it surfaces as a
-     * `SCRIPT_ERROR` from the trigger rule that dispatched it. Validation here is limited to what
-     * can be checked without a JS parser: non-blank, and within the platform's byte cap.
+     * This package does not parse it, and the platform stores it as-is and runs it as a classic
+     * (non-module) script. The CLI's `validate`, `plan` and `apply` compile it to report a syntax error
+     * before anything is written; without that, a syntax error first surfaces when the version RUNS, as a `SCRIPT_ERROR`
+     * from the trigger rule that dispatched it. Validation here is limited to what can be checked
+     * without a JS parser: non-blank, and within the platform's byte cap.
      */
     source: z
       .string()
@@ -1860,7 +1965,7 @@ const BlueprintScriptEntrySchema = z
     /**
      * The input contract the platform ENFORCES on every call of this script version (unlike `declaredInputContract`, which is
      * descriptive only): a JSON Schema object in the platform's small dialect (see `inputSchemaIssue`). Part of the version:
-     * changing it pushes a new version. Needs platform 0.50.0 or later.
+     * changing it pushes a new version.
      */
     inputSchema: z
       .record(z.string(), z.unknown())
@@ -1874,7 +1979,7 @@ const BlueprintScriptEntrySchema = z
      * platform decides which names a version may declare, and declaring one needs the capability mapped to it; this package
      * checks that each entry is a non-empty string (no name is ever empty) and that the list, counted as sent (repeats
      * count), is not longer than the platform accepts. A repeated entry is otherwise allowed: the platform stores the list
-     * distinct and sorted. Needs platform 0.50.0 or later.
+     * distinct and sorted.
      */
     optInOperations: z
       .array(z.string().min(1, { message: 'an operation name cannot be empty' }))
@@ -1964,8 +2069,8 @@ const BlueprintAgentToolSchema = z
     allowWrites: z.boolean().optional(),
     /**
      * Offers a stored script as the tool, by the same `{ name, version }` reference a trigger carries (`version` a version
-     * number as a string, or `latest`). The tool's `name` is then its own (it must not be a catalog tool's name, which the
-     * platform checks), and the script version must declare an `inputSchema`. Needs platform 0.50.0 or later.
+     * number as a string, or `latest`). The tool's `name` is then its own (it must not be a catalog tool's name or start with
+     * `vectros_`, which the platform checks), and the script version must declare an `inputSchema`.
      */
     script: BlueprintTriggerScriptRefSchema.optional(),
     /** The model-facing description of a script tool, 1 to 1,024 characters (a script tool only). */
@@ -2158,11 +2263,9 @@ function lintAgents(value: unknown, ctx: z.RefinementCtx): void {
 const IDENTITY_NAMESPACE_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const FORBIDDEN_IDENTITY_NAMESPACES = new Set(['record', 'document', 'entity', 'user']);
 
-// A declared identity's `kind`: the fixed `user` surface, OR an entity namespace
-// (`org`/`client` — reserved, not built-in — or one you registered). Orgs and clients fold into
-// the generic identity-entity model, so the closed `user|org|client`
-// enum generalizes to any entity-backed namespace. `user` is the one fixed surface
-// that is not a namespace; the reserved surface words are rejected as kinds.
+// A declared identity's `kind`: the fixed `user` surface, OR an entity namespace (`org`/`client` — reserved, not
+// built-in — or one you registered). `user` is the one fixed surface that is not a namespace; the reserved
+// surface words are rejected as kinds.
 const IdentityKindSchema = z.string().min(1).superRefine((val, ctx) => {
   if (val === 'user') return; // the fixed principal surface (createUser)
   if (!IDENTITY_NAMESPACE_RE.test(val)) {
@@ -2372,7 +2475,7 @@ const BlueprintIssuerSchema = z
      * actually scoped. An unverified domain fails the apply with the platform's `400`.
      *
      * Omit to register a domain-less issuer. Omitting it on a re-apply leaves an existing scope
-     * unchanged. On platform 0.45.0 and later a scope is removed only from a registration that
+     * unchanged. A scope is removed only from a registration that
      * already holds the unrestricted `(issuer, audience)` pair, which one created with a domain
      * normally does not (`vectros issuers update --clear-restricted-to-domain` is refused for it):
      * replace it with a new issuer declared without `restrictedToDomain` and verify that, under a
@@ -2444,8 +2547,7 @@ const BlueprintIssuerSchema = z
      * missing after that — so a claim your IdP puts only on the userinfo response still resolves,
      * provided you configured that endpoint.
      *
-     * Omit entirely to capture nothing beyond email (the default, and the behaviour of every
-     * registration authored before this field existed). Capped at 20 entries, each a non-blank name
+     * Omit entirely to capture nothing beyond email (the default). Capped at 20 entries, each a non-blank name
      * of at most 64 characters; a duplicate is REJECTED rather than silently deduplicated, because a
      * repeated name is a sign the declaration does not mean what its author thinks.
      *
@@ -2478,7 +2580,7 @@ const BlueprintIssuerSchema = z
      * More client ids an ID token from this identity provider may be addressed to, for an app's in-app account deletion
      * (`/v1/me/erasure`) when the registration's `audience` is an API rather than the app itself. Up to 10, each non-blank,
      * at most 255 characters, each once. Omitted on a later apply, the stored list is kept; an empty list keeps only
-     * `audience`. Needs platform 0.50.0 or later.
+     * `audience`.
      */
     acceptedIdTokenClientIds: z
       .array(
@@ -2502,16 +2604,15 @@ const BlueprintIssuerSchema = z
 /**
  * A namespace this blueprint needs REGISTERED before anything can reference it
  * via `scope:<namespace>`, use it as a `dataScope`/`identityOverrides` key, or
- * create entities in it. Closely mirrors the platform's own `NamespaceRequest`
- * wire shape (0.40.0's namespace-registration change) — see that endpoint's
- * own docs for the full semantics; this is authoring-time validation only.
+ * create entities in it. Closely mirrors the API's `NamespaceRequest` — see that
+ * endpoint's own docs for the full semantics; this is authoring-time validation only.
  *
  * `org`/`client` are reserved namespace names, not built-ins — registered
  * the same way as any other name, with no permanent exclusion. A
  * context-owned `org` registration is exactly as valid as a context-owned
  * `team` registration. Signup does not register them: an account has them
- * only once it registers them. Accounts created before that change may
- * still hold tenant-wide rows at `specificityRank` 1000/2000 (below) — a
+ * only once it registers them. Some accounts hold tenant-wide registrations
+ * of them at `specificityRank` 1000/2000 (below) — a
  * context-owned registration of either needs a rank the account does not
  * already hold, and shadows a tenant-wide one for this context's own callers.
  *
@@ -2561,9 +2662,7 @@ const BlueprintNamespaceSchema = z
      * blueprint's own context — visible to every context in the account, not
      * just the one this blueprint provisions. `false`/omitted (the default)
      * is the ordinary, context-owned registration every other namespace here
-     * gets. Mutually exclusive with any future context-targeting field this
-     * schema may grow — there is exactly one way to say "not my own context"
-     * today.
+     * gets.
      *
      * A blueprint declaring this does NOT get it automatically: the applying
      * credential must separately hold a platform capability granted only to
@@ -2578,9 +2677,10 @@ const BlueprintNamespaceSchema = z
      * This namespace's position in your account's specificity order (used to
      * break a tie when a caller holds two scope dimensions at once). Required
      * by the platform on registration; MUST be unique across every namespace
-     * in the account, including `org` (1000) and `client` (2000) — pick a
-     * value outside that pair, and outside any other namespace this same
-     * account might register (its own, or another blueprint's).
+     * in the account. Where an account holds tenant-wide `org` and `client`
+     * registrations they use 1000 and 2000, so pick a value outside that pair,
+     * and outside any other namespace this same account might register (its
+     * own, or another blueprint's).
      */
     specificityRank: z.number().int().min(0).max(1_000_000),
     /**
@@ -2611,14 +2711,12 @@ const BlueprintNamespaceSchema = z
  * below — one grammar, not a second copy; `org`/`client` are reserved
  * names, not built-ins, checked the same as any other), the membership field
  * co-occurrence rules the platform's own `NamespaceRequest` documents,
- * `specificityRank` uniqueness WITHIN this blueprint (a partial check — the
- * platform is the only party that can see the rest of the account's
- * namespaces, including `org`=1000/`client`=2000 IF the account has actually
- * registered them (the platform does not auto-provision org/client at
- * signup — those ranks are only taken once an account explicitly registers
- * them), so a collision with those or another blueprint's registration still
- * surfaces at apply, same as the platform's own non-idempotent-registration
- * collision), and `namespace` uniqueness within this blueprint's own list.
+ * `specificityRank` uniqueness WITHIN this blueprint (offline, this file is
+ * all there is to see; the account's other registrations, including `org`
+ * (1000) and `client` (2000) once an account registers them, are checked by
+ * the CLI's `apply` and `plan --tenant` against the live account before
+ * anything is written), and `namespace` uniqueness within this blueprint's
+ * own list.
  */
 /** The platform's own key-safe identifier grammar: 1-64 chars, letters/digits/underscore/hyphen. */
 const MEMBERSHIP_FIELD_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -2627,15 +2725,9 @@ function lintNamespaces(value: unknown, ctx: z.RefinementCtx): void {
   if (!value || typeof value !== 'object' || !('namespaces' in value)) return;
   const namespaces = (value as { namespaces?: unknown }).namespaces;
   if (!Array.isArray(namespaces)) return;
-  // For the membershipRecordType-names-an-own-schema check below — the ONE
-  // case a blueprint's namespaces[] can act on data it did not itself bring:
-  // membership resolution reads whatever record type is named here, and
-  // that record type's OWNER (whether created by this blueprint or already
-  // present in the target context) is never re-derived — it is the pack's
-  // say-so alone. Requiring the type to be one of THIS blueprint's own
-  // schemas keeps the reach bounded to what the blueprint ships, the same
-  // "never mint on the pack's say-so alone" principle scope-gate.ts's
-  // KNOWN_CONTROL_PLANE_RESOURCES note draws for this same feature.
+  // For the membershipRecordType-names-an-own-schema check below. Membership resolution reads whatever record
+  // type is named here, so the type must be one of THIS blueprint's own schemas: that keeps the reach bounded to
+  // what the blueprint ships.
   const rawSchemas = (value as { schemas?: unknown }).schemas;
   const declaredSchemaTypes = new Set(
     (Array.isArray(rawSchemas) ? rawSchemas : [])
@@ -2717,14 +2809,9 @@ function lintNamespaces(value: unknown, ctx: z.RefinementCtx): void {
       }
     }
     const hasLevelField = ns.membershipLevelField !== undefined;
-    // Matches the platform's own definition exactly (levels != null &&
-    // !levels.isEmpty()) — an EMPTY array is "no levels declared", the same
-    // as omitting the key entirely, not "levels declared, zero of them".
-    // `!== undefined` alone disagreed: `{ membershipLevelField: 'x',
-    // membershipLevels: [] }` linted clean (both "present") but 400'd at
-    // apply (the platform's all-or-nothing check saw the field with no
-    // labels) — exactly the "lints clean, fails at apply" class this rule
-    // exists to prevent.
+    // Matches the platform's own rule: an EMPTY array is "no levels declared", the same as omitting the key
+    // entirely, not "levels declared, zero of them". So `{ membershipLevelField: 'x', membershipLevels: [] }` is
+    // refused here rather than at apply.
     const hasLevels = Array.isArray(ns.membershipLevels) && ns.membershipLevels.length > 0;
     if (hasLevelField !== hasLevels) {
       ctx.addIssue({
@@ -2851,9 +2938,8 @@ const BlueprintSeedRecordSchema = z.discriminatedUnion('surface', [
 // DEFERRED_NAMESPACES carries the matching entry, so the token also survives
 // install-time resolution to reach this lint and the server at all.)
 //
-// Two features widened the legal zone further, both PLACEMENT
-// only (see `lintRoleAssumable` below for the narrower per-form grammar
-// `roleAssumable` additionally enforces):
+// The legal zone also covers two other places, both PLACEMENT only (see `lintRoleAssumable` below for the
+// narrower per-form grammar `roleAssumable` additionally enforces):
 //   - `fragments.<name>` — a fragment IS a dataScope map (same
 //     shape `roles[].dataScope` is), so wherever it lands via `dataScopeRef`
 //     it must already have been legal to write inline.
@@ -3038,27 +3124,14 @@ function lintIdentityRefs(value: unknown, ctx: z.RefinementCtx): void {
   walk(value, []);
 }
 
-// The scope-VALUE grammar the platform enforces server-side once a `scope:<ns>`
-// value is stored — mirrors the CLI's own scope-value grammar byte-for-byte.
-// `:` is excluded because the value becomes an entity id inside a colon-split
-// storage key (one bad value breaks a whole batched resolution, not just its
-// own row); `$`, `{`, `}` are excluded because a stored value is substituted
-// into a scope clause and the RESULT is re-parsed for placeholders, so a
-// placeholder-shaped value would be read back as a matcher and widen the
-// credential to a whole compartment.
+// The scope-VALUE grammar the platform enforces once a `scope:<ns>` value is stored. `:`, `$`, `{` and `}` are
+// excluded: a value is part of a colon-separated key, and a stored value must never read as a placeholder.
 const SCOPE_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-// The scope-NAMESPACE grammar + forbidden set — mirrors the CLI's own copy
-// byte-for-byte (both verified independently against the platform's own
-// namespace pattern and forbidden set, not against each
-// other, so this is not a re-derivation of a re-derivation). `org`/`client`
-// are RESERVED namespaces (platform-defined semantics) but are NOT forbidden —
-// they're valid, ordinary `scope:<ns>` namespaces. `user`/`self`/`tenant`/
-// `context`/`scope` are forbidden because they'd shadow the principal
-// dimension, the `${{ self.* }}` placeholder family, or the partition axes;
-// `record`/`document`/`entity` because they'd collide with a schema
-// reference's fixed-surface resolution; `versions`/`lookup` because they're
-// entity sub-path route segments.
+// The scope-NAMESPACE grammar + forbidden set, as the platform checks them. `org`/`client` are RESERVED
+// namespaces (platform-defined semantics) but are NOT forbidden — they're valid, ordinary `scope:<ns>`
+// namespaces. The forbidden names would shadow the principal dimension, the `${{ self.* }}` placeholder family,
+// a fixed surface or a route segment.
 const SCOPE_NAMESPACE_RE = /^[a-z][a-z0-9_-]{1,31}$/;
 const FORBIDDEN_SCOPE_NAMESPACES: ReadonlySet<string> = new Set([
   'user', 'record', 'document', 'entity', 'self', 'tenant', 'context', 'scope', 'versions', 'lookup',
@@ -3080,30 +3153,15 @@ function scopeNamespaceGrammarError(namespace: string): string | null {
   return null;
 }
 
-// Whole-string form of IDENTITY_REF_LOOSE_RE above — DERIVED from it (anchored,
-// not re-spelled) rather than a second ad-hoc placeholder literal. An
-// `accessProfile.identityOverrides` value IS the field, never text a token is
-// embedded in, so recognizing the documented substitution form means "this
-// value IS a placeholder", not "this value CONTAINS one" — an unanchored,
-// substring `.match()` against the same regex let a value like
-// `${{ identities.team }}-x:y` skip the grammar check entirely with its
-// colon-bearing suffix intact, exactly the shape this lint exists to catch.
-//
-// NOTE the anchoring is strict: a value that merely EMBEDS a well-formed token
-// (e.g. that same `-x:y`-suffixed string) is rejected pre-substitution.
-// Low impact by construction — a scope value is an entity id, so suffixing
-// or prefixing one is not a meaningful authoring pattern, and nothing in this
-// package's bundled blueprints, fixtures, or examples authors that shape.
+// Whole-string form of IDENTITY_REF_LOOSE_RE above — DERIVED from it (anchored, not re-spelled). An
+// `accessProfile.identityOverrides` value IS the field, never text a token is embedded in, so the documented
+// substitution form means "this value IS a placeholder", not "this value CONTAINS one": a value that merely
+// EMBEDS a well-formed token (such as `${{ identities.team }}-x:y`) is rejected.
 const IDENTITY_PLACEHOLDER_WHOLE_RE = new RegExp(`^${IDENTITY_REF_LOOSE_RE.source}$`);
 
-// `accessProfile.identityOverrides` mirrors the platform's FULL
-// identity-overrides validation rule, not just the value half:
-// every KEY must be `scope:<ns>` with a grammar-valid, non-forbidden `<ns>`
-// (a bare `orgId`/`clientId` — the retired legacy spellings this field's own
-// comment says are "gone" — or a forbidden namespace like `scope:tenant`
-// currently lints clean and 400s at apply, same defect class as the value
-// gap); the map carries AT MOST 2 dimensions (a record carries
-// at most 2 scope values, so an identity may stamp at most 2); and every VALUE
+// `accessProfile.identityOverrides` mirrors the platform's FULL identity-overrides validation rule, not just the
+// value half: every KEY must be `scope:<ns>` with a grammar-valid, non-forbidden `<ns>`; the map carries AT MOST
+// 2 dimensions (a record carries at most 2 scope values, so an identity may stamp at most 2); and every VALUE
 // is either the documented `${{ identities.<name> }}` substitution token (see
 // that field's own comment above) — the platform grammar's excluded
 // `$`/`{`/`}` would reject every blueprint using one if applied naively — or
@@ -3181,12 +3239,8 @@ function lintIdentityOverrides(
 // carries at most one value per namespace, and the platform's own
 // authored-scopes validation rejects the same shape; an exact repeat (same
 // namespace AND same value) is tolerated as harmless redundancy rather than
-// flagged as a conflict. The schema-level `.max()` still
-// bounds RAW entry count (not distinct-namespace count), so an exact-repeat
-// entry padding a 3rd slot remains over-strict relative to the platform in
-// that one narrow, adversarial-authoring-only shape — not worth
-// moving the cap out of the schema layer for a shape nothing in this repo's
-// fixtures, seed data, or bundled blueprints authors.
+// flagged as a conflict. The schema-level `.max()` still bounds RAW entry count (not distinct-namespace count),
+// so an exact repeat counts toward the limit.
 function lintScopeEntries(
   entries: readonly unknown[] | undefined,
   path: (string | number)[],
@@ -3247,25 +3301,19 @@ function lintNamespacedScopeArrays(value: unknown, ctx: z.RefinementCtx): void {
   (bp.seed ?? []).forEach((s, i) => lintScopeEntries(s.scopes, ['seed', i, 'scopes'], ctx));
 }
 
-// The last unvalidated member of the ownership-scope-grammar defect class:
-// `dataScope` KEYS, on BOTH `accessProfile.dataScope` and every
-// `roles[].*.dataScope` clause. The VALUE array elements are already
-// shape-checked (non-blank string | null) by the field schema, but a KEY like
-// the retired bare `orgId`/`clientId`, or a forbidden namespace such as
-// `scope:tenant`, lints clean and 400s at apply — the same gap
-// `lintIdentityOverrides` closed for `identityOverrides`' keys. `userId` is
-// the one non-namespaced key this field allows (the principal dimension, per
-// the field's own doc comment) — every other key must be a grammar-valid,
+// `dataScope` KEYS, on BOTH `accessProfile.dataScope` and every `roles[].*.dataScope` clause: exactly the keys
+// the platform accepts are `userId` (the principal dimension), `'*'` (the default rule for every dimension the
+// clause does not name; a dimension named in the same clause takes precedence over it), and a grammar-valid,
 // non-forbidden `scope:<ns>`.
 //
-// Deliberately KEYS ONLY: `dataScope` VALUES are a richer grammar than a
-// literal owner id — `${{ self.* }}`/`${{ under.self.* }}` runtime
-// placeholders are legal here (confined to `roles[].dataScope` by the
-// separate `lintSelfTokenPlacement`, forbidden in `accessProfile.dataScope`)
-// — and composing a literal-value grammar check with that existing placement
-// confinement is a distinct piece of work this function does not attempt.
+// Deliberately KEYS ONLY: `dataScope` VALUES are a richer grammar than a literal owner id — `${{ self.* }}`/`${{
+// under.self.* }}` runtime placeholders are legal here (confined to `roles[].dataScope` by the separate
+// `lintSelfTokenPlacement`, forbidden in `accessProfile.dataScope`).
+/** The `dataScope` key that states a default rule for every dimension the clause does not name. */
+const DATA_SCOPE_WILDCARD_KEY = '*';
+
 function lintDataScopeKey(key: string, path: (string | number)[], ctx: z.RefinementCtx): void {
-  if (key === 'userId') return;
+  if (key === 'userId' || key === DATA_SCOPE_WILDCARD_KEY) return;
   const ns = key.startsWith('scope:') ? key.slice('scope:'.length) : null;
   const nsError = ns === null ? null : scopeNamespaceGrammarError(ns);
   if (ns === null || nsError !== null) {
@@ -3274,7 +3322,8 @@ function lintDataScopeKey(key: string, path: (string | number)[], ctx: z.Refinem
       path,
       message:
         ns === null
-          ? `'${key}' is not allowed — dataScope keys must be 'userId' or a namespaced 'scope:<namespace>' key ` +
+          ? `'${key}' is not allowed — dataScope keys must be 'userId', '*' (every dimension the clause does not name) ` +
+            "or a namespaced 'scope:<namespace>' key " +
             "(the bare 'orgId'/'clientId' spellings are retired)"
           : `dataScope['${key}'] ${nsError}`,
     });
@@ -3292,11 +3341,9 @@ function lintDataScopeKey(key: string, path: (string | number)[], ctx: z.Refinem
  *
  * - **The two sets stay SEPARATE, and a schema is checked against only the surface(s) it declares.**
  *   Checking the UNION rejects a real, shipping document-only blueprint over `recordType`, a key the
- *   document model never writes. That regression is on the record platform-side; do not reintroduce
- *   it here.
- * - **`status` is on NEITHER set.** Documents always kept lifecycle on their own `lifecycleStatus`
- *   field, and records stopped publishing a lifecycle `status` key, so a filterable `status` field is
- *   now legitimate on both surfaces. The bundled agentic-sdlc blueprints rely on exactly this.
+ *   document surface never writes.
+ * - **`status` is on NEITHER set.** Neither surface keeps a lifecycle `status` key of its own in the
+ *   index, so a filterable `status` field is legitimate on both. The bundled agentic-sdlc blueprints rely on exactly this.
  * - **An identity-only schema (`user`/`entity`) reserves NOTHING.** Identity models are not indexed
  *   through the indexable-metadata path at all, so there is no platform map to collide with.
  *
@@ -3307,6 +3354,8 @@ const RECORD_RESERVED_FILTERABLE_FIELD_IDS: ReadonlySet<string> = new Set([
 ]);
 const DOCUMENT_RESERVED_FILTERABLE_FIELD_IDS: ReadonlySet<string> = new Set([
   'tenantId', 'model_type', 'owner_id', 'title', 'folderId', 'rootFolderId', 'recordType',
+  // Kept for the document text-provenance metadata the platform sets.
+  'textSource', 'ocrConfidence', 'ocrLowConfidenceWordRatio',
 ]);
 
 /**
@@ -3472,9 +3521,8 @@ function lintDataScopeRefs(value: unknown, ctx: z.RefinementCtx): void {
 // `roles[].assumable`'s grammar, mirroring the platform's own
 // authoring-time grammar check for this field server-side.
 //
-// The rule the accepted forms satisfy, stated once because it decides every
-// future case rather than just today's: an `assumable` grant may depend on a
-// plain literal, or on the credential's own PRINCIPAL, and on nothing else.
+// The rule the accepted forms satisfy: an `assumable` grant may depend on a plain literal, or on the
+// credential's own PRINCIPAL, and on nothing else.
 // The principal is the one identity dimension `/v1/auth/token/assume` can
 // never change, so a grant keyed on it means the same thing before and after
 // an assume. Three consequences:
@@ -3770,11 +3818,8 @@ function lintWritePolicies(value: unknown, ctx: z.RefinementCtx): void {
 function lintScripts(value: unknown, ctx: z.RefinementCtx): void {
   const bp = value as {
     scripts?: Record<string, unknown>;
-    // `version` is NOT optional here, matching `BlueprintTriggerScriptRefSchema`'s own
-    // `z.string().min(1)`. Typing it optional invited a `version === undefined` guard below that
-    // could never fire — and a dead guard reads to the next person as though the case is reachable.
-    // A nested parse failure aborts before this top-level refinement runs, so by the time we are
-    // here every `scriptRef` present has a `version`.
+    // `version` is required, matching `BlueprintTriggerScriptRefSchema`: a nested parse failure aborts before
+    // this top-level refinement runs, so every `scriptRef` present here has a `version`.
     triggers?: Record<string, { scriptRef?: { name?: string; version: string } }>;
     agents?: Record<string, { tools?: Array<{ name: string; script?: { name?: string; version: string } }> }>;
   };
@@ -3935,13 +3980,9 @@ function lintTriggers(value: unknown, ctx: z.RefinementCtx): void {
       // 'self-family' zone, where self/under/member are correct and must stay legal for its ordinary
       // use as an access-profile grant.
       //
-      // The platform gate is not subtree-shaped: it runs on BOTH the inline-scopes leg and the
-      // roleIds leg, because the escalation is in what the
-      // grant RESOLVES to at fire time and a composed role carries a clause exactly as an inline one
-      // does. Without this, a blueprint composing a role whose dataScope carries
-      // `${{ self.scope.org }}` lints clean and then 400s partway through applying it — the
-      // failure this lint exists to prevent, and the same "one leg over" miss that produced the
-      // platform finding in the first place.
+      // The platform's check covers both the inline scopes and the composed roles, because what matters is what
+      // the grant RESOLVES to at fire time. Without this, a blueprint composing a role whose dataScope carries
+      // `${{ self.scope.org }}` would fail partway through applying it.
       for (const clause of bp.roles?.[roleId] ?? []) {
         for (const [dim, raw] of Object.entries(clause?.dataScope ?? {})) {
           for (const v of Array.isArray(raw) ? raw : [raw]) {
@@ -4049,14 +4090,9 @@ function expandDataScopeRefs(bp: Blueprint): Blueprint {
       changedThisRole = true;
       const { dataScopeRef, ...rest } = clause;
       if (!(dataScopeRef in fragments)) {
-        // Never reachable through the public parseBlueprint() API — the
-        // superRefine pass that runs first in the same call already rejects
-        // any dataScopeRef that doesn't resolve. This is a defensive check
-        // for a caller that ever invokes this function on its own or a
-        // future refactor that lets the two drift: falling back to an empty
-        // dataScope here would silently mint an UNCONSTRAINED clause, the
-        // worse of the two bad outcomes this lint's own doc comment already
-        // reasons through — so this throws instead of guessing.
+        // Never reachable through parseBlueprint() — the superRefine pass that runs first already rejects any
+        // dataScopeRef that doesn't resolve. For any other caller: an empty dataScope here would mint an
+        // UNCONSTRAINED clause, so this throws instead.
         throw new Error(
           `expandDataScopeRefs: dataScopeRef '${dataScopeRef}' does not resolve against fragments — ` +
             'this should have been caught by lintDataScopeRefs before parseBlueprint reaches this function',
@@ -4148,9 +4184,8 @@ function lintIssuerContext(value: unknown, ctx: z.RefinementCtx): void {
   const bp = value as { contextId?: string; issuers?: Array<{ issuerId?: string; contextId?: string }> };
   if (!Array.isArray(bp.issuers)) return;
   bp.issuers.forEach((issuer, i) => {
-    // `contextId === undefined` is defensive, not a tolerated shape: the field is required, and a
-    // missing required string aborts the object parse before superRefine runs. Kept so this reads
-    // as a total function if the field ever becomes optional; it is not an escape hatch.
+    // `contextId === undefined` is defensive, not a tolerated shape: the field is required, and a missing
+    // required string aborts the object parse before superRefine runs.
     if (issuer.contextId === undefined || issuer.contextId === bp.contextId) return;
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -4165,6 +4200,143 @@ function lintIssuerContext(value: unknown, ctx: z.RefinementCtx): void {
   });
 }
 
+// ---------------------------------------------------------------------------
+// `connectors` — the app context's hosted MCP connector.
+// ---------------------------------------------------------------------------
+//
+// A hosted MCP connector is how an MCP client such as Claude reaches this app context: the client is given the connector's
+// URL, and each user signs in through the identity provider of the context's registered issuer, with no API key. A
+// context has at most one connector, so the list holds at most one entry (a list, so that no format change is needed if
+// that ever changes). The connector signs users in through an OAuth client the tenant created at its identity provider
+// (`idp`); a confidential client's secret is never part of a blueprint: it is set after the apply, out of band
+// (`vectros connector set-secret`), because a blueprint value lands in the command line and in the plan.
+//
+// `posture: full`, or a `toolAllowlist` entry that writes data, needs a root API key (exposing tools that write is an
+// owner's act); the plan says so and the apply refuses up front on any other credential.
+const MAX_CONNECTOR_NAME_LENGTH = 64;
+
+const BlueprintConnectorIdpSchema = z
+  .object({
+    /** `oidc`: an OAuth client at the identity provider of the context's registered issuer. */
+    type: z.literal('oidc'),
+    /** `byo` (the default): an OAuth client you created at your own identity provider. */
+    mode: z.literal('byo', { message: "idp.mode must be 'byo' (an OAuth client you created at your own identity provider)" }).optional(),
+    /** The OAuth client ID at your identity provider. */
+    oauthClientId: z
+      .string()
+      .min(1)
+      .max(255)
+      .regex(/^[\x21-\x7E]+$/, { message: 'idp.oauthClientId must be printable ASCII with no spaces' }),
+    /** `confidential` (the client has a secret, set after the apply) or `public` (PKCE only). */
+    clientType: z.enum(['confidential', 'public']),
+    /** The OAuth scopes to request, for example `openid`, `email`, and `offline_access` where your identity provider supports it. */
+    scopes: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(128)
+          .regex(/^[\x21\x23-\x5B\x5D-\x7E]+$/, {
+            message: 'each idp.scopes entry must be an OAuth scope token: printable ASCII, no space, double quote or backslash',
+          }),
+      )
+      .max(20)
+      .refine((xs) => new Set(xs).size === xs.length, { message: 'idp.scopes must not repeat a scope' })
+      .optional(),
+    /** For an identity provider whose access tokens name an API (Auth0): the registered issuer's `audience`. Omit it for Google and Microsoft Entra ID. */
+    audience: safeDisplayString(z.string().min(1).max(1024)).optional(),
+    /** Never in a blueprint: a blueprint value lands in the command line and in the plan. */
+    clientSecret: z
+      .never({
+        message:
+          'a client secret is never part of a blueprint (it would land in the command line and in the plan). ' +
+          'Remove it, and set it after the apply with `vectros connector set-secret`.',
+      })
+      .optional(),
+  })
+  .strict();
+
+const BlueprintConnectorSchema = z
+  .object({
+    /** Shown by MCP clients to your users and to the model. 1-64 characters, with at least one visible character. */
+    name: safeDisplayString(z.string().min(1).max(MAX_CONNECTOR_NAME_LENGTH)).refine((v) => v.length === 0 || v.trim().length > 0, {
+      message: 'a connector name needs at least one visible character',
+    }),
+    /** The app context the connector serves; when given, it must be the blueprint's own `contextId`. */
+    contextId: z.string().regex(CONTEXT_ID_RE).optional(),
+    /** `active` or `disabled`. Omit it to leave the live connector's status as it is (a new connector is active). */
+    status: z.enum(['active', 'disabled']).optional(),
+    /** `readOnly` (the default) exposes only the tools that never write data; `full` exposes every tool and needs a root key. */
+    posture: z.enum(['readOnly', 'full']).optional(),
+    /** More tools to expose beyond the posture, by name. A tool that writes data needs a root key. */
+    toolAllowlist: z.array(z.string().min(1).max(64)).max(CONNECTOR_TOOL_NAMES.length).optional(),
+    idp: BlueprintConnectorIdpSchema,
+  })
+  .strict();
+
+export type BlueprintConnector = z.infer<typeof BlueprintConnectorSchema>;
+
+/**
+ * The connector's context is the blueprint's; its allowlist names real tools, each once, and none in the namespace reserved
+ * for custom tools.
+ */
+function lintConnectors(
+  bp: {
+    contextId?: string;
+    issuers?: Array<{ contextId?: string; audience?: string }>;
+    connectors?: Array<{ name?: string; contextId?: string; toolAllowlist?: string[]; idp?: { audience?: string; oauthClientId?: string } }>;
+  },
+  ctx: z.RefinementCtx,
+): void {
+  const known = new Set<string>(CONNECTOR_TOOL_NAMES);
+  // The platform requires a connector's audience to equal the context's registered issuer's. When this blueprint declares
+  // that issuer, the two can be compared here; an issuer registered outside the blueprint is checked at the apply.
+  const issuerAudiences = (bp.issuers ?? []).filter((x) => x.contextId === bp.contextId).map((x) => x.audience);
+  (bp.connectors ?? []).forEach((c, i) => {
+    const audience = c.idp?.audience;
+    if (audience !== undefined && issuerAudiences.length > 0 && !issuerAudiences.includes(audience)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['connectors', i, 'idp', 'audience'],
+        message: `connector '${c.name}': idp.audience must equal the audience of the app context's issuer declared in this blueprint`,
+      });
+    }
+    // With no audience the platform forwards the id_token, whose audience is the OAuth client. It refuses the connector at the apply,
+    // after the issuer is already registered, so it is refused here first.
+    const clientId = c.idp?.oauthClientId;
+    if (audience === undefined && clientId !== undefined && issuerAudiences.length > 0 && !issuerAudiences.includes(clientId)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['connectors', i, 'idp', 'audience'],
+        message:
+          `connector '${c.name}': idp.audience is required, because the audience of the app context's issuer declared in this ` +
+          'blueprint is not idp.oauthClientId',
+      });
+    }
+    if (c.contextId !== undefined && c.contextId !== bp.contextId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['connectors', i, 'contextId'],
+        message:
+          `connector '${c.name}' targets app context '${c.contextId}', but this blueprint provisions '${bp.contextId}'. ` +
+          `A connector serves the blueprint's own context: set it to '${bp.contextId}' or leave it out.`,
+      });
+    }
+    const seen = new Set<string>();
+    (c.toolAllowlist ?? []).forEach((tool, j) => {
+      const path = ['connectors', i, 'toolAllowlist', j];
+      if (tool.startsWith(CONNECTOR_CUSTOM_TOOL_PREFIX)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `toolAllowlist entry '${displaySafe(tool)}' starts with '${CONNECTOR_CUSTOM_TOOL_PREFIX}', which is reserved.` });
+      } else if (!known.has(tool)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `toolAllowlist entry '${displaySafe(tool)}' is not a Vectros MCP tool` });
+      } else if (seen.has(tool)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `toolAllowlist names '${tool}' more than once` });
+      }
+      seen.add(tool);
+    });
+  });
+}
+
 /**
  * Which loader-phase a top-level blueprint field's resources are applied in
  * (`@vectros-ai/cli`'s `runLoader`):
@@ -4172,7 +4344,7 @@ function lintIssuerContext(value: unknown, ctx: z.RefinementCtx): void {
  *     (`provisioning:c`), before the per-context wildcard re-mint. Tenant-wide
  *     provisioning config, the same category as the app-context create itself.
  *     `issuers` specifically applies under a SECOND bootstrap-scoped mint,
- *     re-pinned to the blueprint's own context (`@vectros-ai/cli` 0.16.0+) — the
+ *     re-pinned to the blueprint's own context — the
  *     platform requires that combination (`provisioning:c` AND context
  *     confinement) for `POST/GET/DELETE /v1/auth/issuers`, which neither the
  *     first (default-pinned) bootstrap mint nor the per-context wildcard mint
@@ -4232,6 +4404,9 @@ export const BLUEPRINT_FIELD_PHASES: Readonly<Record<string, LoaderPhase>> = Obj
   // itself, which the bootstrap phase already creates, so there is nothing for the in-context pass
   // to do with it.
   identityProjectionClaims: 'bootstrap',
+  // A connector write needs the platform provisioning capability (or a root key), which only the bootstrap phase holds, and
+  // the context's issuer, registered earlier in the same phase.
+  connectors: 'bootstrap',
 });
 
 export const BlueprintSchema = z
@@ -4239,16 +4414,9 @@ export const BlueprintSchema = z
     /** Stable blueprint id (the `--blueprint <name>` selector + idempotency key). */
     name: safeDisplayString(z.string().min(1)),
     version: safeDisplayString(z.string().min(1)),
-    // NOT safeDisplayString — deliberately: that wrap breaks real, multi-line-authored
-    // blueprint `description`s. `description` is never interpolated into any
-    // rendered plan-preview line (`buildPlan`'s header prints
-    // `name`/`version`/`contextId`, never `description`), so
-    // wrapping it protected a sink that does not exist. It also actively broke real content:
-    // this is exactly the field authors reach for a YAML folded (`>`) or literal (`|`) block
-    // scalar to write, and clip chomping (the YAML default) always leaves exactly one trailing
-    // `\n` — which `safeDisplayString` rejects as a C0 control, indistinguishable from a
-    // forgery attempt. See `safeDisplayString`'s own doc for why this is a property of the
-    // wrapper, not a one-off carve-out for this field alone.
+    // NOT safeDisplayString — deliberately. `description` is never interpolated into any rendered plan-preview
+    // line, and it is the field authors write as a YAML folded (`>`) or literal (`|`) block scalar, whose one
+    // trailing `\n` `safeDisplayString` would reject.
     description: z.string().min(1),
     /** The app-context the profile + scoped key bind to (e.g. "mcp"). */
     contextId: z.string().regex(CONTEXT_ID_RE, {
@@ -4280,9 +4448,10 @@ export const BlueprintSchema = z
     /**
      * Settings of the app context itself. On a create every declared setting is sent. On a re-apply the ordinary ones
      * (description, readAccessLogDefault, meteringAxis, principalBurstLimit, principalUsageCap) are reconciled to the declared
-     * values, and a key left out keeps the stored value. allowSelfErasure and selfErasureGraceDays are reconciled the same way,
-     * under the bootstrap phase's credential, which holds the provisioning capability they need (platform 0.52.0 or later; an
-     * older platform refuses it on an existing context, and the apply reports the difference instead).
+     * values, and a key left out keeps the stored value. allowSelfErasure, selfErasureGraceDays, excludeUntypedFromPersonExport, allowSelfExport,
+     * selfExportMasksSensitive, selfExportReadyEmail and selfExportReadyEmailOptional are reconciled the same way,
+     * under the bootstrap phase's credential, which holds the provisioning capability they need. A setting
+     * the platform did not store is reported as not applied.
      */
     appContext: z
       .object({
@@ -4302,6 +4471,20 @@ export const BlueprintSchema = z
         // than the account's, on a new context) can be set only by the account owner: the apply fails with errorCode
         // RECOVERY_WINDOW_OWNER_ONLY, and the owner sets it in the developer portal.
         recoveryWindowDays: z.union([z.literal(0), z.literal(35), z.literal(90), z.literal(180), z.literal(365)]).optional(),
+        // true leaves this context's documents with no schema, and its folders, out of a person's data export. Reconciled like
+        // allowSelfErasure, under the bootstrap credential pinned to this context.
+        excludeUntypedFromPersonExport: z.boolean().optional(),
+        // true lets a signed-in end user request an export of their own data in this context. Reconciled like allowSelfErasure.
+        allowSelfExport: z.boolean().optional(),
+        // true leaves sensitive fields masked in an end user's own export (by default they are shown). Reconciled like
+        // allowSelfErasure.
+        selfExportMasksSensitive: z.boolean().optional(),
+        // false stops the email that tells an end user their own export is ready (on by default), for every export in this
+        // context; a single request cannot turn it back on. Reconciled like allowSelfErasure.
+        selfExportReadyEmail: z.boolean().optional(),
+        // true lets a single export request turn that email off for its own export (off by default). Reconciled like
+        // allowSelfErasure.
+        selfExportReadyEmailOptional: z.boolean().optional(),
       })
       .strict()
       .optional(),
@@ -4339,6 +4522,11 @@ export const BlueprintSchema = z
      */
     issuers: z.array(BlueprintIssuerSchema).optional(),
     /**
+     * Optional hosted MCP connector for this app context (at most one) — see {@link BlueprintConnectorSchema}. Applied in
+     * the BOOTSTRAP-token phase, after the issuers: a connector signs its users in through the context's registered issuer.
+     */
+    connectors: z.array(BlueprintConnectorSchema).max(1, { message: 'an app context has at most one connector, so a blueprint declares at most one' }).optional(),
+    /**
      * Optional namespaces to register before anything else needs them — see
      * {@link BlueprintNamespaceSchema}. Applied in the BOOTSTRAP-token phase,
      * alongside app-context/service-principal creation and issuers, BEFORE
@@ -4357,26 +4545,25 @@ export const BlueprintSchema = z
      * the user, projecting it exposes it on a profile in this context. Declaring a name here that no
      * issuer captures is not an error — it simply never fills.
      *
-     * <p><b>Kept in step at each sign-in (platform 0.52.0 or later).</b> Each time a member signs in to
+     * Kept in step at each sign-in. Each time a member signs in to
      * this app context, their projection is brought in line with this list and the claims the provider asserts:
      * a changed value is updated, a newly declared name is added, and a name removed from the list, or
-     * no longer asserted, is removed. Since platform 0.53.0, a name removed from the list is also left out of every
+     * no longer asserted, is removed. A name removed from the list is also left out of every
      * profile read at once; a declared name's value changes only at its member's next sign-in here, so one whose member
      * never signs in here keeps its values for the names still declared; an INVITED member has none until they accept and sign in.
      *
-     * <p><b>Authority.</b> Setting this needs the platform provisioning capability — the same
+     * Setting this needs the platform provisioning capability — the same
      * authority the bootstrap credential already uses to register issuers and declare namespaces.
      * An ordinary `app-contexts:u` credential may rename its own context but may not opt it into
      * projecting IdP-golden identity data, so this field is only settable on the bootstrap phase's
      * own token, never on the per-context wildcard the in-context load runs under.
      *
-     * <p>Omit to leave the context's existing declaration unchanged; declare an empty list to
+     * Omit to leave the context's existing declaration unchanged; declare an empty list to
      * project nothing. Capped at 20 entries, each a non-blank name of at most 64
      * characters, duplicates rejected — the same bounds `capturedClaims` carries.
      *
-     * <p>Sent when the apply creates the app context; on a re-apply against an existing context it is
-     * updated to the declared list when it differs, under the bootstrap phase's credential (platform
-     * 0.52.0 or later; an older platform refuses it, and the apply reports the difference instead). Each
+     * Sent when the apply creates the app context; on a re-apply against an existing context it is
+     * updated to the declared list when it differs, under the bootstrap phase's credential. Each
      * sign-in to this app context then brings that member's projection in line with the list.
      */
     identityProjectionClaims: z
@@ -4399,7 +4586,8 @@ export const BlueprintSchema = z
       .optional()
       .superRefine(assertNoDuplicateClaimNames('identityProjectionClaims')),
     /**
-     * Optional scripts this blueprint SHIPS: scriptName -> `{ source, declaredInputContract? }`.
+     * Optional scripts this blueprint SHIPS: scriptName -> `{ source, declaredInputContract?, inputSchema?,
+     * optInOperations?, destinations? }`.
      *
      * Distinct from a trigger's `scriptRef`, which only NAMES a script and requires it to already
      * exist. Pushed BEFORE the `triggers` block, because a `scriptRef` is validated at declare time.
@@ -4415,7 +4603,7 @@ export const BlueprintSchema = z
      * These FIRE. A record write on a schema that opts in via `capabilities.triggersEnabled`
      * dispatches the rule's script, which runs asynchronously in a sandbox under the grant declared
      * here — so a trigger's `allowedActions`/`dataScope`/`capabilities` (or the roles its `roleIds`
-     * composes) are live authority, not a declaration awaiting a future release. Author the grant as
+     * composes) are live authority. Author the grant as
      * narrowly as you would any other credential's.
      */
     triggers: BlueprintTriggersSchema.optional(),
@@ -4444,6 +4632,7 @@ export const BlueprintSchema = z
     lintSeedSurfaces(bp, ctx);
     lintIdentitySurfaces(bp, ctx);
     lintIssuerContext(bp, ctx);
+    lintConnectors(bp, ctx);
     lintNamespaces(bp, ctx);
     lintTriggers(bp, ctx);
     lintTriggerFields(bp, ctx);
@@ -4541,7 +4730,7 @@ export type IdentitiesDecl = z.infer<typeof IdentitiesDeclSchema>;
 /**
  * A single structural validation problem, flattened to a readable field path +
  * message. Exposed on {@link BlueprintValidationError.issues} so programmatic
- * callers (a future web authoring UI, CI annotations) get structure without
+ * callers (a web authoring UI, CI annotations) get structure without
  * re-parsing the rendered message.
  */
 export interface BlueprintIssue {

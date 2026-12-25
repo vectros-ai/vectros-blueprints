@@ -108,8 +108,8 @@ const taskManagement: Blueprint = {
       //   • `project` — EQUALITY (a grouping key, not ordered): enumerate one
       //     project's tasks directly, no search. Each equality lookup uses 1 of the
       //     schema's 7 fast index slots.
-      //   • `dueDate` — RANGE: ordered `from`/`to`/`prefix` queries ("tasks due this
-      //     week", "due in 2026-06"). Range lookups use a relationship row, not a
+      //   • `dueDate` — RANGE: ordered `from`/`to` queries ("tasks due this
+      //     week", "due in June"). Range lookups use a relationship row, not a
       //     slot, and are billed at the range rate. ISO-8601 sorts chronologically,
       //     so the order is correct.
       // `externalId` has a built-in first-class finder and must NOT be redeclared here.

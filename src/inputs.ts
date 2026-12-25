@@ -1,6 +1,5 @@
 /**
- * Blueprint variable substitution — the install-time resolver
- * (spec `blueprint-variable-substitution`).
+ * Blueprint variable substitution — the install-time resolver.
  *
  * A blueprint can declare a top-level `inputs:` block and reference its values
  * (and a tiny reserved `vectros.*` built-in namespace) with GitHub-Actions-style
@@ -13,7 +12,7 @@
  * Two tiers — DO NOT conflate:
  *   - install-time substitution (HERE): `${{ inputs.x }}`, `${{ vectros.* }}`,
  *     resolved by the trusted loader before any API call.
- *   - the runtime sentinel `$self` (agent-memory): a literal value the platform
+ *   - the runtime sentinel `$self`: a literal value the platform
  *     resolves per-principal at use. This resolver MUST leave `$self` and ANY
  *     `$`-prefixed value untouched — it only ever matches the `${{ … }}` form.
  *
@@ -31,7 +30,7 @@ import { displaySafeLines, neutralizeIssues, type BlueprintIssue } from './types
 /** Allowed input names: identifier-like (so they read cleanly inside `${{ inputs.x }}`). */
 const INPUT_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-/** Scalar value types an input may declare / resolve to (V1 — no objects/arrays). */
+/** Scalar value types an input may declare / resolve to (no objects or arrays). */
 export type InputScalar = string | number | boolean;
 
 /** A single declared input (one entry under the top-level `inputs:` block). */
@@ -78,7 +77,7 @@ function scalarType(v: unknown): 'string' | 'number' | 'boolean' | 'other' {
 /**
  * A short, STABLE, non-cryptographic token derived from the install context id.
  * FNV-1a (32-bit) → base36. Deterministic: same contextId ⇒ same suffix ⇒
- * idempotent re-installs (matches the seeding-and-idempotency upsert contract).
+ * idempotent re-installs.
  * Used ONLY to namespace tenant-wide service-principal externalIds so two
  * installs of one blueprint in the same tenant (different contexts) don't
  * collide. Not security-sensitive.
@@ -145,17 +144,13 @@ const DEFERRED_NAMESPACES = new Set(['self', 'identities', 'under', 'member', 'i
 
 /**
  * Bare (dot-less) runtime sentinels this install-time resolver must ALSO leave
- * untouched — found live: `${{ any }}` (the platform's "claim this
+ * untouched: `${{ any }}` (the platform's "claim this
  * dimension without enumerating values" `dataScope` sentinel, already
  * recognized by the CLI's own `lint.ts`) has no `.` at all, so it matches
  * neither {@link WHOLE_TOKEN_RE}
  * nor {@link DEFERRED_INNER_RE} (both require a `namespace.name` shape) and
- * fell through to the generic "malformed reference" error the first time a
- * blueprint actually authored it in a role's `dataScope` — a create-side
- * scope key genuinely needs a value-less claim exactly like this, so it is
- * not a corner case. Same fix shape as the `member` entry above: an
- * install-time resolver has to know about EVERY runtime placeholder form
- * it must defer, not just the ones already exercised by an existing test.
+ * would otherwise be reported as a malformed reference. A create-side scope
+ * key in a role's `dataScope` needs a value-less claim exactly like this.
  */
 const DEFERRED_BARE_TOKENS = new Set(['any']);
 
@@ -178,11 +173,10 @@ const DEFERRED_BARE_TOKENS = new Set(['any']);
  * whole-string variant needed.
  *
  * An optional trailing `:label` on the LAST segment covers `member`'s leveled selector,
- * {@code ${{ member.scope.<ns>:<level> }}} (the platform's own placeholder grammar for it) — `self`/
+ * `${{ member.scope.<ns>:<level> }}` (the platform's own placeholder grammar for it) — `self`/
  * `under` never use a colon suffix, so this is additive for them (their tokens simply never match
  * it). Without this, the colon breaks the plain `[A-Za-z_]\w*` segment match and the WHOLE colon
- * form fails install-time resolution outright as a malformed reference, same shape as the missing
- * `DEFERRED_NAMESPACES` entry this pattern already fixes.
+ * form fails install-time resolution outright as a malformed reference.
  */
 const DEFERRED_NS_ALTERNATION = [...DEFERRED_NAMESPACES].join('|');
 const DEFERRED_INNER_RE = new RegExp(
@@ -376,7 +370,7 @@ function resolveValues(
  * `supplied` is the merged value map (the CLI applies `--set` > `--values` >
  * declared `default` precedence before calling this; declared defaults are
  * applied here). A blueprint with no `inputs:` block and no `${{ … }}` tokens
- * passes through unchanged (back-compat) — but a stray `${{ … }}` or an unknown
+ * passes through unchanged — but a stray `${{ … }}` or an unknown
  * reference is still reported (never silently empty).
  *
  * Built-ins are derived from the document's LITERAL `contextId` (it cannot

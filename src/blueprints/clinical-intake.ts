@@ -13,7 +13,7 @@
  * via the MCP server) and see the sensitive fields show `[redacted]` in EVERY
  * historical row → search for a phrase from the note and get zero hits → AND
  * STILL find the record by exact client name via the blind-index lookup
- * (the value is HMAC'd into the index, never stored in the clear). The
+ * (the value is HMAC'd into the index, never stored there in the clear). The
  * compliance story you can run in 60 seconds, on synthetic data only.
  *
  * `capabilities.auditHistory: true` is explicit (it is the platform default,
@@ -103,7 +103,7 @@ const clinicalIntake: Blueprint = {
           fieldId: 'ssn',
           fieldType: 'string',
           sensitive: true,
-          description: 'PHI. Destroyed before the audit snapshot is written — unrecoverable.',
+          description: 'PHI. Left out of the version history, which keeps only a redaction marker in its place.',
           validation: { pattern: '^\\d{3}-\\d{2}-\\d{4}$' },
           renderHints: { label: 'SSN', widget: 'text', order: 12, section: 'Client (PHI)' },
         },
@@ -123,10 +123,10 @@ const clinicalIntake: Blueprint = {
       //     worklist ("all outpatient-counseling intakes", "all new intakes").
       //   • `clientName` — a SENSITIVE equality lookup: the value is HMAC'd into a
       //     per-tenant BLIND INDEX, so "find the intake for this exact client name"
-      //     works WITHOUT the name ever being stored in the clear or entering search.
+      //     works WITHOUT the name being in the clear in the index or entering search.
       //     A sensitive lookup is equality-only — a blind hash is not orderable, so
       //     it can never be range-enabled.
-      //   • `submittedAt` — RANGE: ordered `from`/`to`/`prefix` for a date worklist.
+      //   • `submittedAt` — RANGE: ordered `from`/`to` for a date worklist.
       // 4 equality lookups (of 7 fast slots) + 1 range row. The OTHER PHI fields
       // (dateOfBirth/ssn/clinicalNote) are deliberately NOT lookups here.
       lookupFields: [

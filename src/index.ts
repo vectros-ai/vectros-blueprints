@@ -12,6 +12,15 @@ export {
   companyNameOf,
   isRestrictedToDomainName,
   FIELD_TYPES,
+  ARRAY_ITEM_TYPES,
+  arrayAliasItemType,
+  RESERVED_FIELD_NAMES,
+  RESERVED_FIELD_NAME_PREFIX,
+  hasReservedPlatformPrefix,
+  MAX_NESTED_FIELD_DEPTH,
+  MAX_NESTED_FIELDS_PER_FIELD,
+  NESTED_FIELD_TYPES,
+  type BlueprintNestedFieldDef,
   PUBLIC_SEARCH_RESERVED_NAMES,
   type Blueprint,
   type BlueprintFieldDef,
@@ -34,6 +43,7 @@ export {
   type IdentitiesDecl,
   type BlueprintIssue,
   type BlueprintIssuer,
+  type BlueprintConnector,
   type BlueprintNamespace,
   type BlueprintScriptEntry,
   type BlueprintScripts,
@@ -104,3 +114,10 @@ export function getBlueprint(name: string): Blueprint | undefined {
   return BUNDLED_BLUEPRINTS.find((b) => b.name === name);
 }
 export { inputSchemaIssue, storedInputSchemaForm, sameJson } from './script-input-schema.js';
+export {
+  CONNECTOR_TOOL_NAMES,
+  CONNECTOR_READ_ONLY_TOOL_NAMES,
+  CONNECTOR_CUSTOM_TOOL_PREFIX,
+  connectorNeedsRootKey,
+  type ConnectorToolName,
+} from './connector-tools.js';

@@ -41,7 +41,7 @@
  * group scope). Status of tracked work belongs in your issue tracker; memory
  * holds the context AROUND it.
  *
- * No bundled SEED in this version: the content artifacts live on the document
+ * No bundled SEED: the content artifacts live on the document
  * surface and the cross-surface graph is populated by the ingest agent (the
  * `document_ingest` / `record_create` path), not the bootstrap seed step — so the
  * context provisions empty and is filled from your corpus. (Production contexts
@@ -104,8 +104,7 @@ const EDITOR_ACTIONS = [...DATA_PLANE_ACTIONS, 'records:d', 'documents:d', 'fold
 // reads EVERY document in the context. That is safe ONLY because members have
 // NO document-CREATE grant anywhere in the role, so no private (scopes: [])
 // document can exist here. Do NOT add `documents:c`/`documents:u` to any member
-// clause until `documents:r` is scoped per type (platform 0.46.0 accepts `documents:r:<type>`; this clause
-// does not use it yet); a test pins this.
+// clause unless you first narrow `documents:r` to the shared types (`documents:r:<type>`).
 const MEMBER_SHARED_READ_ACTIONS = [
   'records:r:control',
   'records:r:convention',
@@ -834,8 +833,7 @@ const agenticSdlc: Blueprint = {
       // role dataScope (the private tier; this blueprint has no team tier keyed
       // on a shared scope). Deliberately a
       // SINGLE flexible type so the recall hook queries ONE typeName; the flavor
-      // is the `kind` field, mirroring the file-memory taxonomy it replaces, so
-      // migration is 1:1. Isolation is enforced by the ROLE (type-scoped
+      // is the `kind` field. Isolation is enforced by the ROLE (type-scoped
       // `records:*:memory` actions + owner dataScope), NOT the schema — the
       // schema is tier-agnostic.
       typeName: 'memory',
@@ -848,7 +846,7 @@ const agenticSdlc: Blueprint = {
           required: true,
           searchable: true,
           validation: { minLength: 1, maxLength: 200 },
-          description: 'A short handle for the memory (the file-memory "name" slug analog).',
+          description: 'A short handle for the memory, shown as its headline.',
           renderHints: { label: 'Title', widget: 'text', order: 1, displayField: true },
         },
         {
@@ -859,9 +857,8 @@ const agenticSdlc: Blueprint = {
           renderHints: { label: 'Body', widget: 'textarea', order: 2 },
         },
         {
-          // The flavor of memory — mirrors the file-memory frontmatter `type:` so
-          // a migration maps 1:1. `observation` is the episodic/scratch flavor
-          // (TTL-able when the thread tier lands); the rest are durable.
+          // The flavor of memory. `observation` is the episodic/scratch flavor;
+          // the rest are durable.
           fieldId: 'kind',
           fieldType: 'enum',
           filterable: true,
@@ -964,8 +961,7 @@ const agenticSdlc: Blueprint = {
         },
         {
           // The `[[see-also]]` link between a principal's own memories (self-ref, SAME
-          // owner). One-cardinality in this version (the proven reference shape); a
-          // many-cardinality see-also graph is a later extension.
+          // owner). It holds one link.
           fieldId: 'relatedTo',
           fieldType: 'reference',
           targetTypeName: 'memory',
@@ -976,7 +972,7 @@ const agenticSdlc: Blueprint = {
           renderHints: { label: 'Related to', order: 13 },
         },
       ],
-      // externalId is the memory's stable slug (the file-memory `name:`) — the idempotent
+      // externalId is the memory's stable slug — the idempotent
       // upsert key — sent top-level, not declared as a field.
       // ⚖ LEAN by design: `memory` is the HIGHEST-VOLUME, churniest record here, so it only
       // carries lookups for fields we ENUMERATE DETERMINISTICLY. `area`/`agent`/`status` are
@@ -1007,7 +1003,7 @@ const agenticSdlc: Blueprint = {
       // platform rather than by every caller remembering to filter. Make this
       // HYBRID and the corpus of unchecked claims starts competing with the
       // curated KB for retrieval slots, which is the one failure this type
-      // exists to prevent. They stay reachable by id and by the two lookups
+      // exists to prevent. They stay reachable by id and by the lookups
       // below, which is all a disposition workflow needs.
       //
       // Note the consequence for the fields: `filterable` narrows SEARCH, and
@@ -1100,10 +1096,9 @@ const agenticSdlc: Blueprint = {
           // THE VERDICT, and deliberately a plain payload field rather than the
           // record's own ACTIVE/ARCHIVED status. Settling a candidate is
           // REVERSIBLE — a wrong dismissal has to be undoable — and a write-side
-          // visibility flip is the wrong tool for a reversible state: it is
-          // asynchronous, it moves the record out from under readers, and it
-          // leaves the index status of a once-indexed row stranded. A filterable
-          // payload field flips synchronously and reads the same for everyone.
+          // visibility flip is the wrong tool for a reversible state: it
+          // moves the record out from under readers. A payload field changes in
+          // place and reads the same for everyone.
           fieldId: 'disposition',
           fieldType: 'enum',
           enumValues: ['pending', 'stored', 'documented', 'ignored'],
@@ -1175,9 +1170,8 @@ const agenticSdlc: Blueprint = {
       // questions and one of them is a conjunction:
       //
       //   `disposition`            — "what is waiting ANYWHERE?" The cross-session
-      //                              review queue. Low cardinality, so its
-      //                              partitions are large; that is inherent to the
-      //                              question and the pending set is small.
+      //                              review queue. The pending
+      //                              set is small.
       //   `sessionId`              — "everything belonging to this conversation",
       //                              settled candidates included.
       //   (sessionId, disposition) — "what is still waiting IN this conversation".
@@ -1186,15 +1180,12 @@ const agenticSdlc: Blueprint = {
       //                              read, not a filter over everything ever
       //                              proposed.
       //
-      // The composite earns its slot because that third question is the HOTTEST
-      // read in the system — it is what an agent is shown as it works, so it runs
-      // far more often than the queue-wide scan does. Without it the answer is the
+      // The composite earns its slot because that third question is asked most
+      // often: it is what an agent is shown as it works. Without it the answer is the
       // more selective single lookup plus a filter in the caller.
       //
-      // `sessionId` LEADS, and the order is not cosmetic: the leading field
-      // becomes the partition key. Leading with `disposition` would sort every
-      // candidate ever proposed into four partitions; leading with `sessionId`
-      // gives one small partition per conversation. Order is also
+      // `sessionId` LEADS, and the order is not cosmetic: a query can match
+      // the leading field alone, never the second one alone. Order is also
       // migration-locked, so it cannot be corrected later.
       //
       // A composite matches a LEADING RUN of its fields, so `(sessionId,
@@ -1210,8 +1201,7 @@ const agenticSdlc: Blueprint = {
       // No `sortBy`: it defaults to the record's creation time, which is already
       // the primary key the review queue orders by. Naming `proposedAt` instead
       // would order by the WORKER's clock, and that is stamped when a proposal is
-      // queued rather than when it is stored — the two disagree by exactly the
-      // outage a durable queue exists to survive.
+      // queued rather than when it is stored.
       lookupFields: [
         'disposition',
         'sessionId',
@@ -1238,7 +1228,7 @@ const agenticSdlc: Blueprint = {
   // data-plane app (app.vectros.ai) shows their KB — its switcher lists only
   // contexts the signed-in user holds an active access profile in, and bootstrap
   // grants the human none by default. Bind it after bootstrap with:
-  //   vectros access grant --principal usr_<your-user-id> --context agentic-sdlc --role editor
+  //   vectros access grant --principal usr_<your-user-id> --context agentic-sdlc --tenant live --role editor
   // (or the admin app's Access > Contexts > agentic-sdlc > Profiles > Create).
   // The editor gets the full data plane so a human curator can browse, write/correct,
   // AND hard-delete the KB (EDITOR_ACTIONS = the service key's set + delete). The
@@ -1267,7 +1257,7 @@ const agenticSdlc: Blueprint = {
     //      axis).
     // There is no team-shared *working* memory (a group-owned tier every member
     // reads and writes). Bind with
-    // `vectros join agentic-sdlc --role member`; verify a binding with
+    // `vectros join agentic-sdlc --tenant live --role member`; verify a binding with
     // `vectros access explain --principal me --context agentic-sdlc`.
     member: [
       // dataScope: {} echoes clause 1's own "UNSCOPED, but safe" call-out above
@@ -1295,7 +1285,7 @@ const agenticSdlc: Blueprint = {
     displayName: 'Agentic SDLC Knowledge Base',
   },
 
-  // No bundled seed in this version: the content artifacts live on the document
+  // No bundled seed: the content artifacts live on the document
   // surface and the cross-surface graph is populated by the ingest agent
   // (document_ingest / record_create), not the bootstrap seed step. Production
   // contexts provision with `vectros bootstrap --no-seed` regardless.

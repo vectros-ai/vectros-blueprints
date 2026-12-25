@@ -192,7 +192,7 @@ test('a field that names or refers to a resource must be literal in a split blue
     [{ issuers: [{ issuerId: tok }] }, /issuers\.0\.issuerId/],
     [{ issuers: [{ issuerId: 'idp', selfSignupPolicies: [{ roleId: tok }] }] }, /selfSignupPolicies\.0\.roleId/],
     [{ issuers: [{ issuerId: 'idp', selfSignupPolicies: [{ roleId: 'r', additionalRoleIds: ['a', tok] }] }] }, /selfSignupPolicies\.0\.additionalRoleIds\.1/],
-    [{ schemas: [{ typeName: 'a', publicView: { mode: 'record', ownedBy: ['userId', tok] } }] }, /schemas\.0\.publicView\.ownedBy\.1/],
+    [{ schemas: [{ typeName: 'a', erasedWith: ['userId', tok], publicView: { mode: 'record' } }] }, /schemas\.0\.erasedWith\.1/],
     [{ schemas: [{ typeName: 'a', fields: [{ fieldId: 'c', fieldType: 'asset', documentTypes: [tok] }] }] }, /schemas\.0\.fields\.0\.documentTypes\.0/],
     [{ agents: { h: { tools: [{ name: 't', script: { name: tok, version: 'latest' } }] } } }, /agents\.h\.tools\.0\.script\.name/],
     [{ namespaces: [{ namespace: tok }] }, /namespaces\.0\.namespace/],

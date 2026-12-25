@@ -30,6 +30,7 @@ export const BLUEPRINT_PART_KEYS = [
   'fragments',
   'identities',
   'issuers',
+  'connectors',
   'namespaces',
   'scripts',
   'triggers',
@@ -62,9 +63,10 @@ export const ROOT_STACK = 'root';
 const STACK_NAME_RE = /^[a-z][a-z0-9-]{0,62}$/;
 
 /** List-valued part keys, and the field that names an entry for duplicate detection. */
-const LIST_IDENTITY: Record<'schemas' | 'issuers' | 'namespaces' | 'seed', (entry: unknown) => string | undefined> = {
+const LIST_IDENTITY: Record<'schemas' | 'issuers' | 'connectors' | 'namespaces' | 'seed', (entry: unknown) => string | undefined> = {
   schemas: (e) => stringField(e, 'typeName'),
   issuers: (e) => stringField(e, 'issuerId'),
+  connectors: (e) => stringField(e, 'name'),
   namespaces: (e) => stringField(e, 'namespace'),
   seed: (e) => {
     const typeName = stringField(e, 'typeName');
@@ -124,15 +126,14 @@ function fail(message: string): never {
 
 /**
  * The `include:`/`stacks:` directive of a root document, validated for shape only. Returns
- * `undefined` when the document declares neither key: such a file is a single-file blueprint and
- * takes exactly the path it always did.
+ * `undefined` when the document declares neither key: such a file is a single-file blueprint.
  */
 export function readIncludeDirective(root: unknown): BlueprintIncludeDirective | undefined {
   if (!isPlainObject(root)) return undefined;
   const hasInclude = Object.prototype.hasOwnProperty.call(root, 'include');
   const hasStacks = Object.prototype.hasOwnProperty.call(root, 'stacks');
-  // No `include:` is a single-file blueprint, read exactly as before: a stray `stacks:` is refused there by the
-  // structural validation, as any unknown key always was.
+  // No `include:` is a single-file blueprint: a stray `stacks:` is refused there by the
+  // structural validation, as any unknown key is.
   if (!hasInclude) return undefined;
   const include = root.include;
   if (!Array.isArray(include) || include.length === 0 || !include.every((p) => typeof p === 'string' && p.length > 0)) {
@@ -169,6 +170,7 @@ export interface StackContents {
   fragments: Set<string>;
   identities: Set<string>;
   issuers: Set<string>;
+  connectors: Set<string>;
   namespaces: Set<string>;
   scripts: Set<string>;
   triggers: Set<string>;
@@ -186,6 +188,7 @@ function emptyStack(): StackContents {
     fragments: new Set(),
     identities: new Set(),
     issuers: new Set(),
+    connectors: new Set(),
     namespaces: new Set(),
     scripts: new Set(),
     triggers: new Set(),
@@ -502,8 +505,8 @@ function namingFields(doc: Record<string, unknown>): Array<[Array<string | numbe
   };
   list('schemas').forEach((s, i) => {
     out.push([['schemas', i, 'typeName'], at(s, 'typeName')]);
-    // A public view's `ownedBy` names the namespaces its ownership is read from (`scope:<ns>`), a stack dependency.
-    each(at(s, 'publicView', 'ownedBy'), ['schemas', i, 'publicView', 'ownedBy']);
+    // A schema's `erasedWith` names the namespaces its rows are erased by (`scope:<ns>`), a stack dependency.
+    each(at(s, 'erasedWith'), ['schemas', i, 'erasedWith']);
     const fields = at(s, 'fields');
     if (Array.isArray(fields)) {
       fields.forEach((f, j) => {
@@ -557,11 +560,12 @@ const KIND_TO_KEY: Record<string, BlueprintPartKey> = {
   agent: 'agents',
   namespace: 'namespaces',
   issuer: 'issuers',
+  connector: 'connectors',
   identity: 'identities',
   fragment: 'fragments',
 };
 
-const DECLARED_RE = /\b(schema|role|trigger|script|agent|namespace|issuer|identity|fragment) '([^']+)'/;
+const DECLARED_RE = /\b(schema|role|trigger|script|agent|namespace|issuer|connector|identity|fragment) '([^']+)'/;
 
 /**
  * Split an issue path such as `schemas[7].fields[2].fieldType` or `roles.vendor-admin[0]` into
