@@ -98,7 +98,7 @@ const secondBrain: Blueprint = {
       //   • `capturedAt` — RANGE: ordered `from`/`to` ("captured in June").
       // `externalId` has a built-in first-class finder — look it up directly, never
       // redeclare it here. Equality lookups use the 7 fast index slots (2 used here);
-      // range lookups use a relationship row, billed at the range rate.
+      // range lookups use an index entry, billed at the range rate.
       lookupFields: [
         { fieldName: 'source', sortBy: 'lastUpdated' },
         'status',

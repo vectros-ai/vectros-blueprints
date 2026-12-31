@@ -673,6 +673,16 @@ test('agentic-sdlc: the `member` role composes two memory tiers (shared KB + pri
   }
 });
 
+test('agentic-sdlc: the `hooks` role is one self-scoped clause with only what the memory hooks call', () => {
+  const hooks = getBlueprint('agentic-sdlc')!.roles?.hooks;
+  assert.deepEqual(hooks, [
+    {
+      allowedActions: ['records:r:memory', 'records:cru:candidate', 'search:r'],
+      dataScope: { userId: ['${{ self.userId }}'] },
+    },
+  ]);
+});
+
 test('agentic-sdlc: this version bakes NO org/team ownership (deferred to the shared-scope model)', () => {
   const bp = getBlueprint('agentic-sdlc')!;
   // No org identity declared, and the service key stamps no org override — the

@@ -50,8 +50,8 @@ the trail of how the team's thinking evolved is part of the value.
 - The graph **crosses surfaces** — records point at the documents that justify them,
   documents at the ones they supersede or derive from. Follow the typed references.
 
-Every item's `externalId` is its stable id: re-writing the same id **updates**,
-never duplicates. Per-type field lists are in the guide.
+Every item's `externalId` is its stable id: re-writing the same id never
+duplicates. Per-type field lists are in the guide.
 
 ## How to query
 
@@ -67,9 +67,9 @@ never duplicates. Per-type field lists are in the guide.
   when you also want an exact term / id / slug hit.
 - **`rag_ask`** is an *optional* cited-answer layer on top. It **consumes inference
   balance and may `402` on the free tier**, so never make recall depend on it — the
-  `hybrid_search` passages already carry the answer. A `429` `BALANCE_BUSY` or a `503`
+  `hybrid_search` hits already carry the answer. A `429` `BALANCE_BUSY` or a `503`
   `BALANCE_UNAVAILABLE` is not a shortage: retry after a moment.
-- **Query compact:** hits carry heavy passages — start `limit:3` +
+- **Query compact:** hits carry the matched text — start `limit:3` +
   `uniqueDocuments:true`, tighten the filter before you widen the limit. Type-facet
   by tool: `hybrid_search` uses `typeName`, `record_query` uses `type`.
 
@@ -78,8 +78,8 @@ never duplicates. Per-type field lists are in the guide.
 ## How to capture
 
 - **Document** (decision / design / reference / runbook / postmortem) →
-  `document_ingest` with `title` + markdown `text` + `externalId` + a metadata
-  `payload` (don't repeat the title in `payload`). Set `supersedes` if it replaces
+  `document_ingest` with `title` + markdown `text` + `schemaId` (from `list_schemas`)
+  + `externalId` + a metadata `payload` (don't repeat the title in `payload`). Set `supersedes` if it replaces
   one — write the target first.
 - **Record** (control / convention / gotcha / term) or **memory** → `record_create`
   with a stable `externalId` + typed fields. For a record extracted from a repo
@@ -87,7 +87,8 @@ never duplicates. Per-type field lists are in the guide.
 - **Retire** by flipping `status` (a decision → `superseded`, a gotcha →
   `resolved`); never delete.
 - **Idempotent:** a plain re-create returns the existing item unchanged
-  (`created:false`) — send `upsert:true` to apply an edit. Pick stable slugs.
+  (`created:false`). To apply an edit, send `upsert:true` to `document_ingest`; for a
+  record use `record_update`, or `record_batch_write` with `upsert:true`. Pick stable slugs.
 - Payload shapes per type, and the `<!-- vectros-kb-* -->` markers that keep a
   mirrored repo and its KB in sync, are in the guide.
 

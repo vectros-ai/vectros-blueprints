@@ -67,6 +67,11 @@ test('a trigger admission names the blueprint triggers that run that script, and
     /runs 'cascade-runner'/);
 });
 
+test('the migration path admits a script the blueprint ships, and names nothing else', () => {
+  assert.equal(issues(blueprint({ writePolicy: { update: { via: [{ script: 'signup-shift', paths: ['migration'] }] } } })), '');
+  assert.match(issues(blueprint({ writePolicy: { update: { via: [{ script: 'signup-shift', paths: ['migration'], triggers: ['x'] }] } } })), /'triggers' is required with, and only with/);
+});
+
 test('unknown keys, a malformed seal and an unknown path are refused', () => {
   assert.match(issues(blueprint({ writePolicy: { updates: { via: [] } } })), /updates|Unrecognized/i);
   assert.match(issues(blueprint({ writePolicy: { update: { via: [{ script: 'x', sha256: 'ABC' }] } } })), /64-character/);

@@ -75,10 +75,7 @@ vectros whoami
 this machine's OS credential store (or an encrypted file where none is available),
 and safe-merges an entry naming only that non-secret alias into your **Claude
 Desktop** config; use `--client code` for **Claude Code**, or `--no-merge` to emit
-the snippet without writing a file. Restart your MCP client to load it. (Prefer not
-to install globally? Prefix each command with `npx -y`, e.g.
-`npx -y @vectros-ai/cli bootstrap --tenant live …` — on PowerShell quote the spec:
-`npx -y "@vectros-ai/cli" …`.)
+the snippet without writing a file. Restart your MCP client to load it.
 
 Use `--tenant test` instead to provision into the **test tenant** first (useful for a
 dry-run before committing to your live tenant). There is no default.
@@ -135,6 +132,7 @@ document_ingest:
   title:    <the document's title — intrinsic; documents don't repeat it as metadata>
   text:     <the raw markdown file — the body is the artifact>
   schemaId: <the bound `decision` (or design/reference/runbook/postmortem) schema id>
+  externalId: <a stable slug — a later sync finds the document by it>
   payload:  { summary, status: "accepted", area: "search",
               tags: ["..."], date: "YYYY-MM-DD" }   # metadata only; + refs, e.g. supersedes
 ```
@@ -150,9 +148,10 @@ These are typed fields, not prose — the agent extracts the fields and calls
 `control`'s evidence + `verifiedBy` runbook, a `term`'s unique key + definition).
 
 A one-shot backfill is that agent looped over your `docs/`/ADRs/memory; an ongoing
-sync re-runs it on change, re-ingesting edited source with `upsert: true` so the
-same `externalId`s overwrite in place (a plain re-create returns the existing item
-unchanged, so use `upsert` to propagate edits). Cross-surface edges (a record's
+sync re-runs it on change, re-ingesting edited source with `upsert: true` (on
+`document_ingest`, and on `record_batch_write` for records) so the same `externalId`s
+overwrite in place (a plain re-create returns the existing item unchanged, so use
+`upsert` to propagate edits). Cross-surface edges (a record's
 reference to a document) resolve by the target's `externalId`, so ingest the
 referenced documents before the records that point at them.
 
@@ -185,8 +184,8 @@ inference balance and may be unavailable on the free tier, so don't make recall
 *depend* on it. Scope by type per tool: `hybrid_search` uses `typeName` (which
 narrows documents and records alike), `record_query` uses its `type` argument.
 
-Two `hybrid_search` gotchas worth knowing up front: hits carry the surrounding
-passage, so searches are *heavy* — start `limit:3` + `uniqueDocuments:true` and
+Two `hybrid_search` gotchas worth knowing up front: hits carry the matched
+text, and the surrounding passage only with `includeContext: true` — start `limit:3` + `uniqueDocuments:true` and
 escalate only if needed; and the default `mode:HYBRID` uses `textMode:PHRASE`, so
 ask in **natural language, not keywords** — a full-sentence question rides the
 semantic leg, and a `textScore` of `0` on the keyword leg is **expected and fine**
@@ -205,12 +204,12 @@ also want an exact term/id hit.
 
 > **A lookup is an index the schema declares, so what you can ask is fixed at declare
 > time — not chosen per call.** `record_query`'s `field` names one declared lookup, plus one
-> mode: `value` (exact), `from`+`to` (range), or `prefix`. Ask `list_schemas` which lookups a
-> type actually has rather than assuming.
+> mode: `value` (exact), `from`+`to` (range), or `prefix`. Ask `list_schemas` with
+> `recordType` which lookups a type actually has rather than assuming.
 >
 > Most lookups here name a **single** field, so a multi-field question over those types is
 > answered by looking up the most selective field and narrowing the (small) result set in
-> your own code. That is what the first three rows above do.
+> your own code. That is what the second and third rows above do.
 >
 > One type declares a **combined** lookup: `candidate` over `sessionId` **and**
 > `disposition` together, for "what is still unsettled in this conversation" — see §5. Query
@@ -266,8 +265,10 @@ application code:
   Concretely: the credential that creates and settles candidates is the **bootstrap
   service key** (`ssk_*`), which holds untyped `records:c`/`records:u`. A `member`
   key holds `records:r:candidate` and nothing more, so `record_create candidate …`
-  from a member credential is denied by design — the workflow belongs to your
-  verifying runtime, not to a person.
+  from a member credential is denied by design. If the Claude Code memory hooks are
+  your verifying runtime, add the `hooks` role:
+  `vectros join agentic-sdlc --tenant live --role member --role hooks`. It lets the
+  hooks propose and settle that person's own candidates.
 
 Its fields mirror `memory`'s wherever the two overlap (`title`, `body`, `kind`,
 `area`, `tags`, `sourceRef`), so promoting a verified candidate is a copy rather
@@ -414,8 +415,8 @@ change — every type already has `tags`.)
   is a log entry, not knowledge.
 - **Supersede, don't delete** — flip `status` so the evolution trail survives.
 - **Re-ingest is keyed on `externalId`** — a backfill never double-writes (an
-  unchanged item returns as-is), re-ingesting edited source with `upsert: true` keeps
-  the KB in sync, and the KB can be rebuilt from source at any time.
+  unchanged item returns as-is), re-ingesting edited source with `upsert: true` (for
+  records through `record_batch_write`) keeps the KB in sync, and the KB can be rebuilt from source at any time.
 
 ### Keep it in sync with your source — the self-describing marker
 
@@ -470,8 +471,8 @@ type(s) it feeds and pins that `ref`:
 ```
 
 Sync is then symmetric with documents: on a change to a marked source file, read its
-marker, query its existing records by `sourceRef`, re-distill, and `upsert` each by its
-stable `externalId` — refreshing changed ones, adding new headings, superseding any that
+marker, query its existing records by `sourceRef`, re-distill, and write each with
+`record_batch_write` and `upsert: true`, by its stable `externalId` — refreshing changed ones, adding new headings, superseding any that
 disappeared. Because the `ref` is pinned in the marker (not read from the path), moving the
 file never breaks the link.
 

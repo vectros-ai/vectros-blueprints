@@ -267,3 +267,34 @@ test('script tools on a script THIS blueprint ships: latest only, and the shippe
     msgs(withScriptAgent(scriptTool(), { find: { source: '({ ok: true });' } })).some((m) => /declares no inputSchema here/.test(m)),
   );
 });
+
+const onProvider = (over: Record<string, unknown> = {}): Blueprint =>
+  minimal({ formatVersion: 2, agents: { a: { model: 'vendor/model', providerAlias: 'my-provider', ...over } } });
+
+test('an agent entry takes a providerAlias, exactly as written, with a model id of up to 200 characters', () => {
+  assert.equal(parseBlueprint(onProvider({ providerAlias: ' My Provider ' })).agents?.['a']?.providerAlias, ' My Provider ');
+  assert.doesNotThrow(() => parseBlueprint(onProvider({ model: 'm'.repeat(200), providerAlias: 'p'.repeat(64) })));
+  assert.deepEqual(issues(onProvider({ model: 'm'.repeat(201) })).map((i) => i.path), ['agents.a.model']);
+});
+
+test('without a providerAlias a model id keeps its limit of 100 characters', () => {
+  const withModel = (n: number): Blueprint => minimal({ formatVersion: 2, agents: { a: { model: 'm'.repeat(n) } } });
+  assert.doesNotThrow(() => parseBlueprint(withModel(100)));
+  assert.deepEqual(issues(withModel(101)).map((i) => i.path), ['agents.a.model']);
+});
+
+test('a providerAlias that is blank, too long or has a control character is refused', () => {
+  for (const providerAlias of ['', '  ', 'p'.repeat(65), 'a\nb', 'a\u202eb', 7, null]) {
+    assert.deepEqual(issues(onProvider({ providerAlias })).map((i) => i.path), ['agents.a.providerAlias'], JSON.stringify(providerAlias));
+  }
+});
+
+test('an agent on a providerAlias takes no budget and no rag_ask, in the words the platform uses', () => {
+  assert.deepEqual(issues(onProvider({ budget: { maxInferenceCents: 50 }, tools: [{ name: 'records_get' }, { name: 'rag_ask' }] })), [
+    { path: 'agents.a.budget', message: 'budget does not apply to an agent with a providerAlias; remove it.' },
+    { path: 'agents.a.tools[1]', message: 'rag_ask cannot be used by an agent with a providerAlias; remove it from tools.' },
+  ]);
+  assert.deepEqual(issues(onProvider({ budget: {} })), [], 'an empty budget sets nothing, and the platform takes it too');
+  assert.equal(issues(onProvider({ budget: { periods: [{ period: 'DAY', maxInferenceCents: 500 }] } })).length, 1, 'nor period caps');
+  assert.deepEqual(issues(minimal({ formatVersion: 2, agents: { a: { ...triage, tools: [{ name: 'rag_ask' }], budget: { maxInferenceCents: 50 } } } })), []);
+});

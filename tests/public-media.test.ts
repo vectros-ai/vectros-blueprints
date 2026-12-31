@@ -36,7 +36,7 @@ test('public media: a declaration with every key parses and is kept as written',
   const bp = parseBlueprint(withSchema(s));
   assert.equal(bp.schemas[0].fileProfile, 'PUBLIC_MEDIA');
   assert.deepEqual(bp.schemas[0].contentTypes, ['image/png', 'image/jpeg']);
-  assert.deepEqual(issues(withSchema(media)), [], 'the profile alone (the defaults: image, 10 MiB, all four types)');
+  assert.deepEqual(issues(withSchema(media)), [], 'the profile alone (the defaults: image, 25 MiB, all four types)');
 });
 
 test('public media: fileProfile takes only PUBLIC_MEDIA; the three settings need it', () => {
@@ -63,11 +63,11 @@ test('public media: mediaKinds is a non-empty list of distinct kinds, image only
   has(issues(withSchema({ ...media, mediaKinds: ['audio'] })), /only 'image'/);
 });
 
-test('public media: maxBytes is a whole number from 1 to 10 MiB', () => {
+test('public media: maxBytes is a whole number from 1 to 25 MiB', () => {
   assert.deepEqual(issues(withSchema({ ...media, maxBytes: 1 })), []);
-  assert.deepEqual(issues(withSchema({ ...media, maxBytes: 10485760 })), []);
-  has(issues(withSchema({ ...media, maxBytes: 0 })), /between 1 and 10485760/);
-  has(issues(withSchema({ ...media, maxBytes: 10485761 })), /between 1 and 10485760/);
+  assert.deepEqual(issues(withSchema({ ...media, maxBytes: 26214400 })), []);
+  has(issues(withSchema({ ...media, maxBytes: 0 })), /between 1 and 26214400/);
+  has(issues(withSchema({ ...media, maxBytes: 26214401 })), /between 1 and 26214400/);
   assert.ok(issues(withSchema({ ...media, maxBytes: 1.5 })).length > 0);
 });
 

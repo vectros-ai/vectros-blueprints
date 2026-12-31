@@ -678,3 +678,67 @@ test('fields: REJECTS a SENSITIVE sortBy target too — every projectable path i
   // the platform also refuses a sensitive sortBy target on the schema itself
   assert.deepEqual(paths, ['schemas[0].lookupFields[0].sortBy', 'triggers.t.fields[0]']);
 });
+
+// ── a trigger that runs on a schedule ─────────────────────────────────────────
+
+const schedule = { cron: '0 8 * * MON-FRI', timezone: 'America/New_York' };
+/** A blueprint with one scheduled trigger; `over` changes its entry (a key set to undefined is left out). */
+function scheduled(over: Record<string, unknown> = {}): unknown {
+  return minimal({
+    triggers: { nightly: { schedule, scriptRef, fields: [], allowedActions: ['records:r:intake'], ...over } as unknown as BlueprintTriggerInput },
+  });
+}
+
+test('triggers: accepts a schedule in place of firingSource, with and without paused, and needs no trigger-enabled schema', () => {
+  assert.deepEqual(parseBlueprint(scheduled()).triggers?.nightly.schedule, schedule);
+  assert.equal('paused' in parseBlueprint(scheduled()).triggers!.nightly, false, 'left out stays left out');
+  assert.equal(parseBlueprint(scheduled({ paused: true })).triggers?.nightly.paused, true);
+  assert.equal(parseBlueprint(scheduled({ paused: false })).triggers?.nightly.paused, false);
+  assert.deepEqual(issuePaths({ ...(scheduled() as object), schemas: [] }), []);
+});
+
+test('triggers: needs exactly one of firingSource and schedule', () => {
+  assert.deepEqual(issuePaths(scheduled({ firingSource })), ['triggers.nightly.schedule']);
+  assert.deepEqual(issuePaths(scheduled({ schedule: undefined })), ['triggers.nightly.schedule']);
+});
+
+test('triggers: a schedule is checked for its shape only: five fields and a time zone', () => {
+  for (const cron of ['', '@daily', '0 8 * *', '0 0 8 * * *']) {
+    assert.deepEqual(issuePaths(scheduled({ schedule: { cron, timezone: 'UTC' } })), ['triggers.nightly.schedule.cron'], cron);
+  }
+  for (const timezone of ['', ' ']) assert.deepEqual(issuePaths(scheduled({ schedule: { cron: '0 8 * * *', timezone } })), ['triggers.nightly.schedule.timezone']);
+  assert.deepEqual(issuePaths(scheduled({ schedule: { cron: '0 8 * * *' } })), ['triggers.nightly.schedule.timezone']);
+  // values, the shortest interval and the zone name are the platform's to judge
+  assert.deepEqual(issuePaths(scheduled({ schedule: { cron: '* * * * *', timezone: 'Mars/Olympus' } })), []);
+});
+
+test('triggers: a schedule takes fields [] and no ${{ input.* }} in its grant; paused needs a schedule', () => {
+  assert.deepEqual(issuePaths(scheduled({ fields: ['status'] })), ['triggers.nightly.fields']);
+  assert.deepEqual(issuePaths(scheduled({ dataScope: { 'scope:org': ['${{ input.scope.org }}'] } })), ['triggers.nightly.dataScope.scope:org']);
+  assert.deepEqual(issuePaths(scheduled({ dataScope: { 'scope:org': ['acme'] } })), []);
+  assert.deepEqual(issuePaths(scheduled({ schedule: undefined, firingSource, paused: true })), ['triggers.nightly.paused']);
+});
+
+test('triggers: a caller placeholder in a schedule\'s grant, inline or through a role, is refused with "name the value instead"', () => {
+  const messages = (input: unknown): string[] => {
+    try {
+      parseBlueprint(input);
+      return [];
+    } catch (err) {
+      assert.ok(err instanceof BlueprintValidationError);
+      return err.issues.map((i) => i.message);
+    }
+  };
+  const dataScope = { 'scope:org': ['${{ self.scope.org }}'] };
+  const roles = { own: [{ allowedActions: ['records:r:intake'], dataScope }] };
+  const composed = { allowedActions: undefined, roleIds: ['own'] };
+  const byEvent = { schedule: undefined, firingSource };
+  for (const [over, extra] of [[{ dataScope }, {}], [composed, { roles }]] as const) {
+    const [timed, ...none] = messages({ ...(scheduled(over) as object), ...extra });
+    assert.equal(none.length, 0);
+    assert.match(timed, /No record fires a trigger with a 'schedule': name the value instead/);
+    assert.doesNotMatch(timed, /input\./, 'not sent to a placeholder that a schedule refuses as well');
+    const [event] = messages({ ...(scheduled({ ...over, ...byEvent }) as object), ...extra });
+    assert.match(event, /\$\{\{ input\.\* \}\}/, 'a trigger that a record fires keeps that advice');
+  }
+});

@@ -353,14 +353,14 @@ test('issuers: additionalRoleIds is refused over 9 entries, with a repeat, repea
   assert.ok(issuePaths(policy(['Org_Owner'])).length > 0, 'malformed');
 });
 
-test('issuers: acceptedIdTokenClientIds takes up to 10 non-blank ids of at most 255 characters, each once', () => {
-  const at = (ids: unknown) => issuePaths(minimal({ issuers: [{ ...VALID_ISSUER, acceptedIdTokenClientIds: ids }] } as never));
+for (const field of ['acceptedIdTokenClientIds', 'authorizedParties']) test(`issuers: ${field} takes up to 10 non-blank ids of at most 255 characters, each once`, () => {
+  const at = (ids: unknown) => issuePaths(minimal({ issuers: [{ ...VALID_ISSUER, [field]: ids }] } as never));
   assert.deepEqual(at(['ios-app', 'android-app']), []);
-  assert.deepEqual(at([]), [], 'an empty list keeps only the audience');
+  assert.deepEqual(at([]), [], 'an empty list');
   assert.deepEqual(at(Array.from({ length: 10 }, (_, i) => `c${i}`)), []);
   assert.ok(at(Array.from({ length: 11 }, (_, i) => `c${i}`)).length > 0, 'eleven');
   assert.ok(at([' ']).length > 0, 'blank');
   assert.ok(at(['x'.repeat(256)]).length > 0, 'too long');
   assert.deepEqual(at(['x'.repeat(255)]), []);
-  assert.ok(at(['a', 'a']).some((p) => /acceptedIdTokenClientIds/.test(p)), 'repeated');
+  assert.ok(at(['a', 'a']).some((p) => p.includes(field)), 'repeated');
 });

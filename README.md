@@ -39,7 +39,7 @@ A blueprint is one YAML or JSON document. Its top-level elements:
 | `servicePrincipal` | yes | The service principal that key is bound to (`externalId`, `displayName`). |
 | `seed` | no | Sample records and documents to create. See [`seed`](#seed). |
 | `roles`, `fragments`, `roleAssumable` | no | Named, reusable scope rules for your users, and what a role holder may assume. |
-| `scripts`, `triggers` | no | Stored script source, and rules that run a script when a record is written. |
+| `scripts`, `triggers` | no | Stored script source, and rules that run a script when a record is written or on a schedule. |
 | `agents` | no | Stored agents: a model, a system prompt, tools, limits and a budget per name. Needs `formatVersion: 2`. |
 | `issuers`, `identityProjectionClaims` | no | Trusted identity providers for token exchange, and which of their claims become access-profile values. |
 | `connectors` | no | The app context's hosted MCP connector (at most one): what an MCP client such as Claude can reach, and the identity provider its members sign in with. See [`connectors`](#connectors). |
@@ -202,7 +202,7 @@ A schema additionally accepts:
     index over its fields; declare the range lookup separately.
   - **7-slot budget** — each schema has 7 fast equality slots, taken by its equality
     and composite lookups in declaration order and never freed when a lookup is
-    removed (range lookups use a row, not a slot; ownership ids + `externalId` ride
+    removed (range lookups use an index entry, not a slot; ownership ids + `externalId` ride
     their own); a new equality or composite lookup past the 7 needs `allowOverflow`
     (a higher-cost secondary index).
   - `sortBy` sets the equality-lookup listing order (`createdAt` default,
@@ -237,12 +237,12 @@ A schema additionally accepts:
   a schema declaring a composite must set `allowedSurfaces` to exactly `['record']`
   (or omit it — the loader defaults to `['record']`) — the platform's composite
   index has no document/user/entity reader.
-- **`inline`** (per field) — keep the field on the record row when the payload is stored out of line
+- **`inline`** (per field) — keep the field in the record's primary storage when the payload is stored out of line
   (a large record, or a `LARGE_PAYLOAD` storage profile), so it appears in list and lookup
   projections without `includePayload`. It is also what makes an otherwise-ordinary field
   **projectable into a trigger script**: a rule's `fields` may name a field only if it is `inline`,
   `filterable`, or a lookup field (a leg or its `sortBy` target). Cannot be combined with `sensitive` — a sensitive field is
-  blind-indexed and masked, so a readable row copy would defeat it. The platform also refuses, with
+  blind-indexed and masked, so a readable copy would defeat it. The platform also refuses, with
   a `409`, to remove whatever keeps a field projectable while a live trigger rule still projects it
   — dropping its `inline` flag, its `filterable` flag, or the lookup that carried it.
 - **`capabilities`** — `{ auditHistory, triggersEnabled }`. `auditHistory` defaults to `true` on the
@@ -261,6 +261,9 @@ A schema additionally accepts:
   account's, then 35). A value shorter than the one the type has (or would inherit)
   can be set only by the account owner: the apply fails on that schema, and the owner
   sets the value in the developer portal.
+- **`ocr`** — on a document type: `on` or `off`, whether scanned pages and images are read with OCR when an
+  upload does not say. Each page read is charged, and without this setting an indexed document is read. Left
+  out, the stored value is kept. Needs platform 1.1.0 or later.
 - **`excludeFromPersonExport`** — `true` leaves the type's records and documents out of a
   person's data export (the account owner can still include them in one export). Needs the
   platform's provisioning capability, so the apply writes it in its own step under the
@@ -268,7 +271,7 @@ A schema additionally accepts:
   nothing else. In the default app context the apply reports the difference instead, and the
   account's root API key can set it. A customization (`basedOn`) is left out when its base is,
   whatever it declares. Left out, the stored value is kept.
-- **`backfill`** — `true` to start a backfill of the type's existing records when `apply` changes the schema in a way that leaves them owing one. Default `false`.
+- **`backfill`** — `true` to start a backfill of the type's existing records when `apply` changes the schema in a way that leaves them owing one. Default `false`. A backfill is charged per record it checks (platform 1.1.0 or later) and per record it changes.
 - **`itemType`** — on an `array` field only: the element type (`string`,
   `number`, `boolean`, `date`, `instant`, or `object`). `fieldType: string[]` is the same as `fieldType: array` with
   `itemType: string`, and likewise `number[]`, `boolean[]`, `date[]`, `instant[]` and
@@ -311,7 +314,7 @@ A schema additionally accepts:
 - **`fileProfile: PUBLIC_MEDIA`** (with optional `mediaKinds`, `maxBytes`,
   `contentTypes`) — makes a document schema a public-media type, for images. It needs
   `allowedSurfaces: ['document']`, is never indexed, and cannot use `basedOn`;
-  `mediaKinds` is `['image']`, `maxBytes` at most 10485760 (10 MiB), and
+  `mediaKinds` is `['image']`, `maxBytes` at most 26214400 (25 MiB; above 10485760 needs platform 1.1.0 or later), and
   `contentTypes` a subset of `image/jpeg`, `image/png`, `image/webp`,
   `image/gif`. Leaving the profile, or any of the three settings, out of a later
   apply keeps the stored value; the three settings are refused offline without
@@ -365,8 +368,8 @@ A schema additionally accepts:
 
   A `projection` view may list a `geo` field and must then say how precisely
   it is public in `publicView.geoPrecision`: `{ <field>: 'exact' }`, or a whole
-  number of metres from 100 to 100000, the minimum edge of the grid cell whose
-  centre the public copy holds (the record itself keeps the exact location).
+  number of meters from 100 to 100000, the minimum edge of the grid cell whose
+  center the public copy holds (the record itself keeps the exact location).
   Changing a published precision, in either direction, counts as making more
   data public.
 
@@ -381,15 +384,15 @@ A schema additionally accepts:
 
 ### What account deletion removes
 
-When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's (a folder that still holds a kept item, or a type other records still use, is kept), and the user's access to the context. A row that also carries another owner's stamp (an organisation, a client or any other scope) is shared, and it is kept. By default the user's version and audit history is kept, with only the fields your schemas declare `sensitive` redacted. An erasure request can remove it instead with `auditDisposition: purge`. For self-deletion, choose **Delete** under *History when a user deletes their own account* in the developer portal (**Settings**, compliance retention).
+When a user deletes their own account (with `allowSelfErasure` on), or you erase a user with the erasure API, Vectros deletes what that user solely owns in the app context: the records, documents and folders that carry the user's stamp and no other owner's (a folder that still holds a kept item, or a type other records still use, is kept), and the user's access to the context. When a user deletes their own account, their identity record is deleted too (platform 1.1.0 or later), unless they still have access or data in another app context. An item that also carries another owner's stamp (an organization, a client or any other scope) is shared, and it is kept. By default it still names the user as an owner. To remove the user as an owner, send `retainedRows: clearAttribution` with the erasure request (platform 1.1.0 or later); for self-deletion, the account owner makes the same choice in the developer portal. The content is kept either way. By default the user's version and audit history is kept, with only the fields your schemas declare `sensitive` redacted. An erasure request can remove it instead with `auditDisposition: purge`. For self-deletion, choose **Delete** under *History when a user deletes their own account* in the developer portal (**Settings**, compliance retention).
 
 Design your types with this in mind:
 
-- **A person's own data** (their profile, their preferences, their private notes): declare `erasedWith: [userId]` on the type, and the person's deletion removes its records even when an organisation's stamp is on them too.
+- **A person's own data** (their profile, their preferences, their private notes): declare `erasedWith: [userId]` on the type, and the person's deletion removes its records even when an organization's stamp is on them too.
 - **A public type** declares `erasedWith` (it is required there): its records are deleted with any one of the listed owners.
 - `erasedWith` applies to records and typed documents. Folders and untyped documents follow the rule above.
-- **A private type that an organisation also reads** (a membership, a sign-up with contact details): its records carry the organisation's scope as well as the user's, so they are kept when the person deletes their account. If they hold personal data the person expects to be removed, delete them yourself, for example from your server when the deletion completes, or tell your users they are kept, or declare `erasedWith: [userId]` on the type so the person's deletion removes them.
-- **Data an organisation owns:** stamp it with the organisation, not with one staff member, or that person's deletion takes it with them.
+- **A private type that an organization also reads** (a membership, a sign-up with contact details): its records carry the organization's scope as well as the user's, so they are kept when the person deletes their account. If they hold personal data the person expects to be removed, delete them yourself, for example from your server when the deletion completes, or tell your users they are kept, or declare `erasedWith: [userId]` on the type so the person's deletion removes them.
+- **Data an organization owns:** stamp it with the organization, not with one staff member, or that person's deletion takes it with them.
 
 ### Access: `accessProfile`, `roles` and related elements
 
@@ -558,14 +561,15 @@ what it was already running. Editing `source` pushes one new version, which ever
 picks up.
 
 A blueprint may also declare a top-level **`triggers`** — a map of trigger name → declaration,
-each naming a schema event that invokes a versioned script under an explicitly declared grant.
+each naming a schema event or a schedule that invokes a versioned script under an explicitly
+declared grant.
 **A declared trigger FIRES.** A record write on a schema that opts in via
 `capabilities.triggersEnabled` dispatches the rule's script, which runs asynchronously in a sandbox
 under the grant declared here — so a trigger's `allowedActions`/`dataScope`/`capabilities`, or the
 roles its `roleIds` composes, are live authority. Author the grant as narrowly as you would any
 other credential's, and review it the same way. Applied per-context like `roles`/`accessProfile`,
 not in the bootstrap phase. A grant naming a control-plane resource (`keys`, `profiles`, `users`,
-`app-contexts`, `access-log`, `scripts`, any op) or the bare wildcard `*` additionally requires the
+`app-contexts`, `access-log`, `scripts`, `agents`, `public-keys`, `migrations`, any op) or the bare wildcard `*` additionally requires the
 applying credential to hold the `trigger-control-plane-grant` capability — no bundled blueprint
 declares one, and this is refused by default. `@vectros-ai/cli` goes further: its scope gate
 admits data-plane grants only, so `vectros bootstrap` and `vectros blueprint apply` refuse
@@ -604,7 +608,7 @@ triggers:
 
 - `fields` — **required** — the record fields projected into the script's `input.record`, and on an
   `UPDATE` firing into `input.previous` (the same fields as they were before the write). On a
-  `DELETE` firing `input.record` carries them from the deleted row, which is the only way a script
+  `DELETE` firing `input.record` carries them from the deleted record, which is the only way a script
   sees anything of it. **`fields: []` is the "project nothing" declaration** — the script still gets
   `input.recordId` — and it is required rather than defaulted so that projecting nothing is
   something you state rather than something you get by forgetting the key.
@@ -614,7 +618,7 @@ triggers:
   never one marked `sensitive`. `parseBlueprint`
   checks this against the schema in the same blueprint, so a mistake is an authoring error rather
   than a `400` partway through an apply. `record` and `previous` together are capped at 224 KB
-  serialised; a firing that exceeds it is not run.
+  serialized; a firing that exceeds it is not run.
 
   ⚠️ **A rule that declares any `fields` must be able to READ what it fires on.** Its grant must hold
   a `records:r` clause covering the firing schema's type — **a grant with no read at all is
@@ -641,6 +645,24 @@ triggers:
   are refused in a trigger's grant, inline or in a role its `roleIds` composes; such a role still
   works for an `accessProfile`.
 
+**A trigger can run on a schedule** instead of a record change. Needs platform 1.1.0 or later.
+
+```yaml
+triggers:
+  morning-digest:
+    schedule: { cron: '0 8 * * MON-FRI', timezone: America/New_York }
+    scriptRef: { name: digest, version: latest }
+    fields: []
+    allowedActions: [records:r:shift, records:c:digest]
+```
+
+- `schedule` takes the same `cron` and `timezone` as `POST /v1/triggers`, and replaces `firingSource`. `parseBlueprint` checks only
+  that `cron` has five fields and that `timezone` is not empty; the platform checks the rest when the blueprint is applied.
+- `fields` must be `[]`, and the grant cannot use `${{ input.* }}`: no record fires the rule.
+- `paused` (optional) stops the rule with `true` and starts it again with `false`, on every apply. Left out, a paused rule stays
+  paused.
+- A trigger cannot change between a record event and a schedule: delete the trigger, then apply again.
+
 **Removing a trigger de-provisions it when you pass `--prune`**, to `vectros bootstrap` or to `vectros blueprint
 apply` (without `--prune` neither deletes anything, and the trigger stays live). Its rule and
 access profile are deleted; its service principal is kept, so re-adding the trigger reattaches to
@@ -661,15 +683,15 @@ storage; remove one with `vectros scripts delete` after `vectros scripts list`.
 blueprint pushed is refused outright (use a different name). A name with no marker (hand-pushed, or
 pushed before markers existed) is refused unless the operator passes `--allow-script-adoption` to
 `bootstrap` or `vectros blueprint apply`, which a blueprint cannot declare for itself; the
-platform's own authorization still applies, so an account owner can adopt any unmarked name but a
-Dev Portal team member cannot adopt a name a different team member hand-pushed. A name this
+platform's own authorization still applies: where the current version records who pushed it, only that caller, or the
+account's root API key, can push onto an unmarked name, and an account owner's login is not an exception. A name this
 blueprint owns, or a new one, needs neither. See the CLI's AUTHORING.md for the full mechanism.
 
 ### `issuers` and `identityProjectionClaims`
 
 A blueprint may also declare top-level **`issuers`** — trusted third-party IdP
 issuers to register for BYO-IdP token exchange, each `{ issuerId, issuer, jwksUri,
-audience, contextId, subClaim?, emailClaim?, userinfoUri?, restrictedToDomain?, selfSignupPolicies?, capturedClaims?, acceptedIdTokenClientIds? }`.
+audience, contextId, subClaim?, emailClaim?, userinfoUri?, restrictedToDomain?, selfSignupPolicies?, capturedClaims?, acceptedIdTokenClientIds?, authorizedParties? }`.
 A re-apply replaces the issuer's whole `selfSignupPolicies` list with the one the blueprint declares, including each entry's `additionalRoleIds`: declare every additional role in the blueprint, or the next apply removes it.
 Deleting an app context retires the issuerId of an issuer whose users signed in through it. A later apply that registers it with a different issuer, jwksUri, audience or subClaim stops at the issuer step. The app context stays.
 `issuer`, `jwksUri` and, when set, `userinfoUri` must be `https://` URLs in printable ASCII whose
@@ -709,6 +731,8 @@ each in that context's own blueprint; that is no extra work, since the
 `(issuer, audience)` uniqueness rule already forces a separate entry per context.
 
 **`acceptedIdTokenClientIds`** lists other client ids an ID token from this identity provider may be addressed to, for an app's in-app account deletion (`/v1/me/erasure`) when the registration's `audience` is an API rather than the app (Auth0, for example): up to 10, each non-blank, at most 255 characters, each once. Leaving it out of a later apply keeps the stored list; an empty list keeps only `audience`.
+
+**`authorizedParties`** lists the client ids allowed to request tokens for this registration (platform 1.1.0 or later): a token's `azp` claim must be one of them. Self-signup with Google needs `restrictedToDomain` or `authorizedParties`. With personal Microsoft accounts it needs `authorizedParties`. GitHub Actions and gitlab.com cannot have self-signup. Same limits as `acceptedIdTokenClientIds`. Leaving it out of a later apply keeps the stored list; an empty list accepts any client.
 
 **`capturedClaims`** names additional OIDC claims — beyond `emailClaim`, which keeps its own field —
 to read from this issuer's tokens on every successful exchange and store as your tenant's golden
@@ -784,9 +808,9 @@ blueprint's own `contextId` by default**.
   are NOT in that set: they're reserved namespace names, not built-ins, registered the
   same way as any other. Signup does not register them: an account has `org` and `client`
   only once it registers them (for example by declaring them here). Accounts created before
-  signup stopped registering them may still hold the rows it made, at `specificityRank` 1000 (`org`)
+  signup stopped registering them may still hold the registrations it made, at `specificityRank` 1000 (`org`)
   and 2000 (`client`); a rank must be unique across the account, so a registration of
-  yours needs a different rank wherever those rows exist. A context-owned registration
+  yours needs a different rank wherever those registrations exist. A context-owned registration
   shadows a tenant-wide one of the same name for this context's own callers.
 - `specificityRank` — an integer `0..1_000_000`, this namespace's position in the
   account's specificity order (breaks ties when a caller holds two scope dimensions
@@ -882,7 +906,7 @@ servicePrincipal:
   displayName: Intake
 agents:
   intake-triage:               # the key IS the agent's name: 1-64 letters, digits, '_' and '-'
-    description: Summarises a new intake record and flags missing fields.
+    description: Summarizes a new intake record and flags missing fields.
     model: claude-sonnet-5-5
     system: You triage intake records. Be concise.
     tools:
@@ -913,6 +937,12 @@ cap unreachable). A period name is checked for its shape only, as `authority` is
 starts in, and a run that would go over a cap is refused by the platform with `AGENT_BUDGET_EXHAUSTED`. `authority` (whose identity the agent's tool calls run with) is checked for its shape only, an
 upper-case name such as `CALLER`, which is the only value the platform accepts. The model, the
 tool names and the minimum budget are checked by the platform when the blueprint is applied.
+
+An entry with a `providerAlias` runs the agent on your own model provider (platform 1.1.0 or later): the alias of one of your provider
+configurations, exactly as stored. `model` is then the provider's own model id, up to 200 characters, which
+Vectros does not check, and `validate` refuses a `budget` and the `rag_ask` tool. The applying credential also
+needs `inference:r`. An entry replaces the whole definition, so leaving `providerAlias` out of an agent that
+had one moves the agent to a platform model, which `model` must then name.
 
 Writing an agent needs the `agents:c` scope on the credential that applies the blueprint, and
 `agents:u` and `agents:r` as well whenever the agent already exists, even when its definition is unchanged. Those are not scopes to put in the

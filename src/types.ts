@@ -512,7 +512,7 @@ const BlueprintFieldDefSchema = z
       ctx.addIssue({ code: z.ZodIssueCode.custom, path, message: `field '${field.fieldId}': ${message}` }),
     );
     // The platform refuses `inline` together with `sensitive`: a sensitive field is blind-indexed
-    // and masked, so keeping a readable copy on the row would defeat it. Caught here so it is an
+    // and masked, so keeping a readable copy would defeat it. Caught here so it is an
     // authoring error rather than a 400 partway through an apply.
     if (field.inline === true && field.sensitive === true) {
       ctx.addIssue({
@@ -677,9 +677,10 @@ const BlueprintCapabilitiesSchema = z
 // admitted; every other write of the type is refused, whoever the caller is. A `via` entry names a script: one this blueprint
 // ships (`script` only: the CLI computes its seal from the declared source, operations and input schema), or any other script
 // version by its `sha256` seal. `paths` defaults to ['execute']; a 'trigger' path names the blueprint's trigger rules
-// (`triggers`) it admits, and a 'tool' path the agent definition ids (`agentIds`). The platform enforces it in addition to the
+// (`triggers`) it admits, a 'tool' path the agent definition ids (`agentIds`), and a 'migration' path any migration that runs the
+// script version (a run has no id until it starts, so there is none to name). The platform enforces it in addition to the
 // caller's own permissions, never instead of them.
-const WRITE_POLICY_PATHS = ['execute', 'trigger', 'tool'] as const;
+const WRITE_POLICY_PATHS = ['execute', 'trigger', 'tool', 'migration'] as const;
 const BlueprintWritePolicyViaSchema = z
   .object({
     script: z.string().min(1),
@@ -765,15 +766,15 @@ function publishWhenIssues(
   });
   return out;
 }
-// How precisely a listed geo field is public: 'exact' (the location as stored) or a whole number of metres, the MINIMUM size of
-// the grid cell whose centre the public copy holds (a cell is somewhat larger away from the equator). Changing a precision on a
+// How precisely a listed geo field is public: 'exact' (the location as stored) or a whole number of meters, the MINIMUM size of
+// the grid cell whose center the public copy holds (a cell is somewhat larger away from the equator). Changing a precision on a
 // published type, in either direction, publishes more: the grids of two cell sizes do not line up, so the cells recorded before
 // and after a change overlap in a smaller area than either of them.
 const GEO_PRECISION_MIN_METRES = 100;
 const GEO_PRECISION_MAX_METRES = 100_000;
 const GeoPrecisionValueSchema = z.custom<'exact' | number>(
   (v) => v === 'exact' || (typeof v === 'number' && Number.isInteger(v) && v >= GEO_PRECISION_MIN_METRES && v <= GEO_PRECISION_MAX_METRES),
-  { message: `a geoPrecision value is 'exact' or a whole number of metres from ${GEO_PRECISION_MIN_METRES} to ${GEO_PRECISION_MAX_METRES}` },
+  { message: `a geoPrecision value is 'exact' or a whole number of meters from ${GEO_PRECISION_MIN_METRES} to ${GEO_PRECISION_MAX_METRES}` },
 );
 /**
  * The issues of an `erasedWith` list: each entry `userId` or `scope:<namespace>`, no entry twice, at most two scope namespaces (the
@@ -889,7 +890,7 @@ const BlueprintPublicViewSchema = z
 // every one is visible in the blueprint, so each is refused here before anything is sent. What needs stored state (adding the
 // profile to a type that already has documents or variants) is left to the platform.
 const PUBLIC_MEDIA_IMAGE_TYPES: readonly string[] = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
-const PUBLIC_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
+const PUBLIC_MEDIA_MAX_BYTES = 25 * 1024 * 1024;
 function publicMediaSchemaIssues(schema: {
   fileProfile?: 'PUBLIC_MEDIA';
   mediaKinds?: readonly string[];
@@ -927,7 +928,7 @@ function publicMediaSchemaIssues(schema: {
     });
   }
   if (schema.maxBytes !== undefined && (schema.maxBytes < 1 || schema.maxBytes > PUBLIC_MEDIA_MAX_BYTES)) {
-    out.push([['maxBytes'], `maxBytes must be between 1 and ${PUBLIC_MEDIA_MAX_BYTES} (10 MiB) for image media`]);
+    out.push([['maxBytes'], `maxBytes must be between 1 and ${PUBLIC_MEDIA_MAX_BYTES} (25 MiB) for image media`]);
   }
   if (schema.contentTypes !== undefined) {
     if (schema.contentTypes.length === 0) out.push([['contentTypes'], 'contentTypes must list at least one type, or be omitted']);
@@ -992,8 +993,8 @@ function publicViewSchemaIssues(schema: {
     else if (f.fieldType === 'geo' && (pv.geoPrecision === undefined || !Object.hasOwn(pv.geoPrecision, id))) {
       out.push([
         ['publicView', 'fields', i],
-        `field '${id}' is a geo field: set publicView.geoPrecision.${id} to 'exact' (the location as stored) or to a minimum cell size in metres ` +
-          `(${GEO_PRECISION_MIN_METRES} to ${GEO_PRECISION_MAX_METRES}: the public copy holds only the centre of that grid cell)`,
+        `field '${id}' is a geo field: set publicView.geoPrecision.${id} to 'exact' (the location as stored) or to a minimum cell size in meters ` +
+          `(${GEO_PRECISION_MIN_METRES} to ${GEO_PRECISION_MAX_METRES}: the public copy holds only the center of that grid cell)`,
       ]);
     }
   });
@@ -1201,6 +1202,9 @@ const BlueprintSchemaSchema = z
     // A value SHORTER than the type's current one (or than what a new type would inherit) can be set only by the account owner:
     // the apply fails on that schema with errorCode RECOVERY_WINDOW_OWNER_ONLY, and the owner sets it in the developer portal.
     recoveryWindowDays: z.union([z.literal(0), z.literal(35), z.literal(90), z.literal(180), z.literal(365)]).optional(),
+    // Whether scanned pages and images of this type's documents are read with OCR when an upload does not say: `on` or `off`. Each
+    // page read is charged. Sent only when declared; a later apply that leaves it out keeps the stored value.
+    ocr: z.enum(['on', 'off']).optional(),
     // true leaves this type's records and documents out of a person's data export (the account's export of one person). The
     // account owner can still include them in one export they request. Setting or clearing it needs the platform's
     // provisioning capability, so the apply writes it in a separate step under the bootstrap credential pinned to this app
@@ -1211,7 +1215,8 @@ const BlueprintSchemaSchema = z
     excludeFromPersonExport: z.boolean().optional(),
     // `true` to start a backfill of the type's existing records when `apply` changes the schema in a way that leaves them
     // owing one. Default `false`. `vectros blueprint apply --backfill` does the same for every schema, and `--no-backfill`
-    // starts none whatever this says. Each record a backfill changes is charged once.
+    // starts none whatever this says. A backfill is charged per record it checks
+    // and per record it changes.
     backfill: z.boolean().optional(),
     fields: z.array(BlueprintFieldDefSchema).default([]),
     lookupFields: z.array(BlueprintLookupFieldSchema).max(10).optional(),
@@ -1256,7 +1261,7 @@ const BlueprintSchemaSchema = z
     // `.nullable()`, not a union with null: a union reports a refused view as a bare 'Invalid input', hiding the reason.
     publicView: BlueprintPublicViewSchema.nullable().optional(),
     // The ownership dimensions a record or typed document of this type is erased with (`userId` and/or `scope:<namespace>`):
-    // erasing the subject of any one of them deletes the row, even co-owned. Declared on a base schema only. A schema that declares
+    // erasing the subject of any one of them deletes the record, even co-owned. Declared on a base schema only. A schema that declares
     // `publicView` declares it too, on every apply (the view and whose erasure removes its records are read together); without a view,
     // omitting it on a re-apply leaves the stored value unchanged, and `null` removes it.
     erasedWith: z.array(safeDisplayString(z.string().min(1))).min(1).max(3).nullable().optional(),
@@ -1267,7 +1272,7 @@ const BlueprintSchemaSchema = z
     writePolicy: BlueprintWritePolicySchema.nullable().optional(),
     // Makes this a public-media document type: a document type for images (the
     // platform's schema `fileProfile`). It needs `allowedSurfaces: ['document']`; the type is never indexed. Once set, a
-    // later apply that leaves it out keeps it. `mediaKinds` (only `image`), `maxBytes` (at most 10 MiB) and
+    // later apply that leaves it out keeps it. `mediaKinds` (only `image`), `maxBytes` (at most 25 MiB) and
     // `contentTypes` (a subset of the four image types) are declared with it. Each is sent only when declared: on create
     // the platform's default applies, and a later apply that leaves one out keeps the stored value.
     fileProfile: z.literal('PUBLIC_MEDIA').optional(),
@@ -1744,7 +1749,8 @@ const BlueprintRoleAssumableMapSchema = z.record(z.string(), BlueprintRoleAssuma
 // The blueprint-authoring surface for an async trigger rule: "when a schema record fires this
 // event, invoke this script version under this grant/manifest." The rule FIRES: a matching record
 // write on a `triggersEnabled` schema dispatches the script asynchronously, under the grant declared
-// here, so this clause is live authority rather than a dormant declaration.
+// here, so this clause is live authority rather than a dormant declaration. A rule may run on a schedule instead of a record
+// event (`BlueprintTriggerScheduleSchema` below).
 //
 // `schemaName` is the schema's declared `typeName` — the blueprint author writes the NAME, not a
 // platform-assigned id, the same self-reference pattern `seed[].typeName` already uses
@@ -1755,6 +1761,19 @@ const BlueprintTriggerFiringSourceSchema = z
   .object({
     schemaName: z.string().min(1),
     event: z.enum(['CREATE', 'UPDATE', 'DELETE']),
+  })
+  .strict();
+
+// When a scheduled rule runs. Only the shape is checked here: the platform checks the values, the shortest interval and the
+// time zone name when the blueprint is applied. safeDisplayString: both are rendered in the plan.
+const BlueprintTriggerScheduleSchema = z
+  .object({
+    cron: safeDisplayString(z.string()).refine((c) => c.trim().split(/\s+/).length === 5, {
+      message: "schedule.cron must have exactly five fields: minute, hour, day of month, month, day of week (e.g. '0 8 * * MON-FRI')",
+    }),
+    timezone: safeDisplayString(z.string()).refine((t) => t.trim() !== '', {
+      message: "schedule.timezone is required: 'UTC' or an IANA name such as 'America/New_York'",
+    }),
   })
   .strict();
 
@@ -1810,7 +1829,15 @@ const BlueprintTriggerManifestSchema = z
 // grant syntax, so the authoring surface mirrors it too.
 const BlueprintTriggerEntrySchema = z
   .object({
-    firingSource: BlueprintTriggerFiringSourceSchema,
+    /** Runs the rule when a record changes. Exactly one of `firingSource` or `schedule`. */
+    firingSource: BlueprintTriggerFiringSourceSchema.optional(),
+    /** Runs the rule at set times. Such a rule has no firing record: `fields` is `[]` and its grant cannot use `${{ input.* }}`. */
+    schedule: BlueprintTriggerScheduleSchema.optional(),
+    /**
+     * Only with `schedule`. Left out, an apply keeps the live state, so a rule somebody or the platform paused stays paused.
+     * `true` pauses the rule and `false` starts it again, on every apply.
+     */
+    paused: z.boolean().optional(),
     scriptRef: BlueprintTriggerScriptRefSchema,
     allowedActions: z.array(safeDisplayString(z.string().min(1))).min(1).optional(),
     roleIds: z.array(z.string().min(1)).min(1).optional(),
@@ -1820,7 +1847,7 @@ const BlueprintTriggerEntrySchema = z
     /**
      * REQUIRED. The record fields this rule projects into its script's `input.record` — and, on an
      * UPDATE firing, `input.previous` (the same fields as they were before the write). On a DELETE
-     * firing `input.record` carries these fields from the deleted row, which is the only way a
+     * firing `input.record` carries these fields from the deleted record, which is the only way a
      * script can see anything of it.
      *
      * **An empty list is the "I project nothing" declaration**, not an omission: the script still
@@ -1835,13 +1862,26 @@ const BlueprintTriggerEntrySchema = z
      * projects.
      *
      * A field the record does not carry arrives as `undefined`, never null. `record` and `previous`
-     * together are capped at 224 KB serialised — a firing whose projected input exceeds that is not
+     * together are capped at 224 KB serialized — a firing whose projected input exceeds that is not
      * run, and is recorded as an `INPUT_TOO_LARGE` failure naming the size.
      */
     fields: z.array(safeDisplayString(z.string().min(1))),
   })
   .strict()
   .superRefine((entry, ctx) => {
+    const refuse = (path: (string | number)[], message: string): void => ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
+    if ((entry.firingSource === undefined) === (entry.schedule === undefined)) {
+      refuse(['schedule'], "a trigger entry needs exactly one of 'firingSource' (run when a record changes) or 'schedule' (run at set times)");
+    } else if (entry.schedule === undefined) {
+      if (entry.paused !== undefined) refuse(['paused'], "'paused' is supported only on a trigger entry with a 'schedule'");
+    } else {
+      if (entry.fields.length > 0) refuse(['fields'], "a trigger entry with a 'schedule' must have 'fields: []': no record fires it");
+      for (const [key, value] of Object.entries(entry.dataScope ?? {})) {
+        if ([value].flat().some((v) => typeof v === 'string' && /\$\{\{\s*input\./.test(v))) {
+          refuse(['dataScope', key], `dataScope['${key}'] uses '\${{ input.* }}', but no record fires a trigger with a 'schedule': name the value instead`);
+        }
+      }
+    }
     const hasInline = entry.allowedActions !== undefined;
     const hasRoleIds = entry.roleIds !== undefined;
     if (hasInline === hasRoleIds) {
@@ -2028,6 +2068,9 @@ export const BLUEPRINT_FORMAT_VERSION = 2;
 const AGENT_LIMITS = {
   descriptionChars: 500,
   modelChars: 100,
+  /** A model provider's own model id, which may be longer than a catalog id. */
+  providerModelChars: 200,
+  providerAliasChars: 64,
   systemChars: 32_000,
   tools: 50,
   maxSteps: 25,
@@ -2098,9 +2141,16 @@ const BlueprintAgentEntrySchema = z
      * support when the blueprint is applied, so an older copy of this package never refuses a value a newer platform accepts.
      */
     authority: z.string().regex(/^[A-Z][A-Z_]{0,31}$/, { message: "authority is an upper-case name such as 'CALLER'" }).optional(),
-    /** The model the agent runs on, by its id in the model catalog. */
+    /** The model the agent runs on: its id in the model catalog or, with `providerAlias`, the provider's own model id. */
     // Shown in the plan preview, so held to the same rule as every other displayed text.
-    model: safeDisplayString(z.string().min(1).max(AGENT_LIMITS.modelChars)),
+    model: safeDisplayString(z.string().min(1).max(AGENT_LIMITS.providerModelChars)),
+    /**
+     * Runs the agent on your own model provider: the alias of one of your provider configurations, exactly as stored. An entry
+     * replaces the whole definition, so leaving it out moves an agent that had one to a platform model, which `model` must then name.
+     */
+    providerAlias: safeDisplayString(z.string().max(AGENT_LIMITS.providerAliasChars))
+      .refine((v) => v.trim() !== '', { message: 'providerAlias must be 1 to 64 characters, not blank, with no control characters.' })
+      .optional(),
     /** The system prompt. */
     system: z.string().max(AGENT_LIMITS.systemChars).optional(),
     /** The tool whitelist. */
@@ -2171,7 +2221,24 @@ const BlueprintAgentEntrySchema = z
       })
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((agent, ctx) => {
+    if (agent.providerAlias === undefined) {
+      if (agent.model.length > AGENT_LIMITS.modelChars) {
+        ctx.addIssue({ code: 'too_big', origin: 'string', maximum: AGENT_LIMITS.modelChars, inclusive: true, path: ['model'], input: agent.model });
+      }
+      return;
+    }
+    // The platform refuses both when the agent is saved; the same words here, before anything is written.
+    if (Object.values(agent.budget ?? {}).some((v) => v !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['budget'], message: 'budget does not apply to an agent with a providerAlias; remove it.' });
+    }
+    (agent.tools ?? []).forEach((tool, i) => {
+      if (tool.name === 'rag_ask' && tool.script === undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['tools', i], message: 'rag_ask cannot be used by an agent with a providerAlias; remove it from tools.' });
+      }
+    });
+  });
 
 // Optional top-level `agents`: a map of agentName -> definition, keyed by name as `scripts` are. Each
 // entry is the CURRENT definition for that name; the platform keeps the versions. Re-applying an
@@ -2401,6 +2468,25 @@ function assertNoDuplicateClaimNames(field: string) {
   };
 }
 
+/** An optional list of up to 10 OAuth client ids, each non-blank, at most 255 characters, each once. */
+const clientIdList = (field: string) =>
+  z
+    .array(
+      safeDisplayString(z.string().max(255, { message: `an ${field} entry must be at most 255 characters` })).refine(
+        (id) => id.trim().length > 0,
+        { message: `an ${field} entry must not be blank` },
+      ),
+    )
+    .max(10, { message: `${field} accepts at most 10 entries` })
+    .optional()
+    .superRefine((ids, ctx) => {
+      const seen = new Set<string>();
+      ids?.forEach((id, i) => {
+        if (seen.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [i], message: `${field} repeats '${id}' — list each client id once` });
+        seen.add(id);
+      });
+    });
+
 // A trusted third-party IdP issuer, registered in the blueprint's BOOTSTRAP-token
 // phase — alongside app-context/service-principal creation, NOT folded into the
 // in-context load with schemas/accessProfile/roles. Tenant-wide provisioning
@@ -2582,22 +2668,14 @@ const BlueprintIssuerSchema = z
      * at most 255 characters, each once. Omitted on a later apply, the stored list is kept; an empty list keeps only
      * `audience`.
      */
-    acceptedIdTokenClientIds: z
-      .array(
-        safeDisplayString(z.string().max(255, { message: 'an acceptedIdTokenClientIds entry must be at most 255 characters' })).refine(
-          (id) => id.trim().length > 0,
-          { message: 'an acceptedIdTokenClientIds entry must not be blank' },
-        ),
-      )
-      .max(10, { message: 'acceptedIdTokenClientIds accepts at most 10 entries' })
-      .optional()
-      .superRefine((ids, ctx) => {
-        const seen = new Set<string>();
-        ids?.forEach((id, i) => {
-          if (seen.has(id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [i], message: `acceptedIdTokenClientIds repeats '${id}' — list each client id once` });
-          seen.add(id);
-        });
-      }),
+    acceptedIdTokenClientIds: clientIdList('acceptedIdTokenClientIds'),
+    /**
+     * The client ids allowed to request tokens for this registration: a token's `azp` claim must be one of them.
+     * Self-signup with Google needs `restrictedToDomain` or `authorizedParties`. With personal Microsoft accounts it needs
+     * `authorizedParties`. GitHub Actions and gitlab.com cannot have self-signup. Same limits as
+     * `acceptedIdTokenClientIds`. Omitted on a later apply, the stored list is kept; an empty list accepts any client.
+     */
+    authorizedParties: clientIdList('authorizedParties'),
   })
   .strict();
 
@@ -2983,6 +3061,11 @@ const IDENTITY_DERIVED_TOKEN_RE = /\$\{\{\s*(?:self|under|member)\.[^}]*?\s*\}\}
 // capture style so a malformed `input.*` token is still DETECTED, not silently missed.
 const INPUT_TOKEN_RE = /\$\{\{\s*input\.[^}]*?\s*\}\}/;
 
+/** Whether the trigger declares a `schedule`, so that no record fires it and `${{ input.* }}` is no way out. */
+function runsOnSchedule(blueprint: unknown, trigger: string | number): boolean {
+  return (blueprint as { triggers?: Record<string, { schedule?: unknown }> }).triggers?.[trigger]?.schedule !== undefined;
+}
+
 function lintSelfTokenPlacement(value: unknown, ctx: z.RefinementCtx): void {
   // 'none': no self-family placeholder is valid here at all.
   // 'self-family': self/under/member are valid (roles[].dataScope, roleAssumable[], fragments[]) —
@@ -3011,8 +3094,10 @@ function lintSelfTokenPlacement(value: unknown, ctx: z.RefinementCtx): void {
             "'${{ self.* }}' / '${{ under.self.* }}' / '${{ member.* }}' resolve against the TRIGGER " +
             "PRINCIPAL's identity, not yours \u2014 a trigger's grant is resolved at fire time under its own " +
             "principal. The platform refuses them in a trigger grant for that reason: the reach they " +
-            "describe is not bounded by your own. Use '${{ input.* }}' to confine the grant to the " +
-            'record that fired the rule, or name literal values.',
+            'describe is not bounded by your own. ' +
+            (runsOnSchedule(value, path[1])
+              ? "No record fires a trigger with a 'schedule': name the value instead."
+              : "Use '${{ input.* }}' to confine the grant to the record that fired the rule, or name literal values."),
         });
       } else if (zone === 'self-family' && INPUT_TOKEN_RE.test(node)) {
         ctx.addIssue({
@@ -3995,9 +4080,11 @@ function lintTriggers(value: unknown, ctx: z.RefinementCtx): void {
                 "'${{ self.* }}' / '${{ under.self.* }}' / '${{ member.* }}' resolve against the " +
                 'TRIGGER PRINCIPAL\'s identity, not yours, so the platform refuses them in a trigger ' +
                 `grant — inline or composed. The role itself is fine for ordinary use; it just cannot ` +
-                'be the grant for a trigger. Give the trigger an inline grant using ' +
-                "'${{ input.* }}' or literal values, or compose a role without an identity-derived " +
-                'dataScope.',
+                'be the grant for a trigger. ' +
+                (runsOnSchedule(bp, name)
+                  ? "No record fires a trigger with a 'schedule': name the value instead, in an inline grant or in another role."
+                  : "Give the trigger an inline grant using '${{ input.* }}' or literal values, or compose a role without an " +
+                    'identity-derived dataScope.'),
             });
           }
         }

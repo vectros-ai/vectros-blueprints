@@ -264,7 +264,7 @@ test('publicView.geoPrecision: a listed geo field needs a declared precision, in
   ];
   const view = (geoPrecision?: unknown, listed: string[] = ['title', 'where']) =>
     withSchema({ fields, publicView: { fields: listed, ownedBy: ['userId'], ...(geoPrecision === undefined ? {} : { geoPrecision }) } });
-  // accepted: 'exact', and whole metres at both edges, kept as written
+  // accepted: 'exact', and whole meters at both edges, kept as written
   for (const ok of ['exact', 100, 1000, 100_000]) {
     assert.deepEqual(issues(view({ where: ok })), [], `value ${String(ok)}`);
     assert.deepEqual(parseBlueprint(view({ where: ok })).schemas[0].publicView?.geoPrecision, { where: ok });
@@ -276,7 +276,7 @@ test('publicView.geoPrecision: a listed geo field needs a declared precision, in
   // the value domain
   for (const bad of [99, 100_001, 0, -1000, 1000.5, '1000', 'EXACT', true, null]) {
     assert.ok(
-      issues(view({ where: bad })).some((i) => /'exact' or a whole number of metres from 100 to 100000/.test(i)),
+      issues(view({ where: bad })).some((i) => /'exact' or a whole number of meters from 100 to 100000/.test(i)),
       `value ${String(bad)}: ${issues(view({ where: bad })).join('; ')}`,
     );
   }

@@ -119,7 +119,7 @@ const MEMBER_SHARED_READ_ACTIONS = [
 
 const agenticSdlc: Blueprint = {
   name: 'agentic-sdlc',
-  version: '1.9.0',
+  version: '1.10.0',
   description:
     "A whole-SDLC system of record for an AI development team — decisions, designs, references, runbooks, post-mortems (as documents) plus controls, conventions, gotchas, and a glossary (as records), cross-linked and recalled by meaning.",
 
@@ -1275,6 +1275,19 @@ const agenticSdlc: Blueprint = {
         // directly would record a verdict nothing actually verified. Reading them
         // is the point: the queue, the verdicts and the corrections are browsable.
         allowedActions: ['records:cru:memory', 'records:r:candidate', 'search:r', 'inference:r'],
+        dataScope: { userId: ['${{ self.userId }}'] },
+      },
+    ],
+    // The Claude Code memory hooks (`@vectros-ai/claude-code-agent-memory`) running as one person:
+    // recall that person's own `memory`, and propose and settle that person's own candidates. The
+    // hooks never write a `memory` record or a curated type, so the role grants neither. It is one
+    // self-scoped clause, meant to be combined with `member`, which adds the curated KB:
+    // `vectros join agentic-sdlc --tenant live --role member --role hooks`.
+    // Unlike `member`, it writes candidates: here the hooks and the agent that checks a candidate
+    // are the verifying runtime.
+    hooks: [
+      {
+        allowedActions: ['records:r:memory', 'records:cru:candidate', 'search:r'],
         dataScope: { userId: ['${{ self.userId }}'] },
       },
     ],

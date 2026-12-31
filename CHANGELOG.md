@@ -3,6 +3,40 @@
 All notable changes to `@vectros-ai/blueprints` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org).
 
+## 1.1.0 — 2026-12-30
+
+### Added
+
+- **A schema's `writePolicy` accepts the `migration` path**, which admits a script version in any migration that runs it. Needs
+  platform 1.1.0 or later.
+- **An `agents` entry takes `providerAlias`**, which runs the agent on your own model provider. `model` may then be up to 200
+  characters, and `budget` and the `rag_ask` tool are refused. Needs platform 1.1.0 or later.
+- **The agentic-sdlc blueprint has a `hooks` role** for the Claude Code memory hooks: it reads one person's own memory, and proposes
+  and settles that person's own candidates. A context set up from an earlier version of the blueprint gets the role when you apply the
+  blueprint again.
+- An issuer takes `authorizedParties`, the client ids allowed to request tokens (up to 10). Needs platform 1.1.0 or later.
+- **A trigger can run on a schedule**: `schedule` (`cron` and `timezone`) in place of `firingSource`, with an optional `paused`. Needs
+  platform 1.1.0 or later. In TypeScript, a trigger's `firingSource` is now optional.
+- **A document type takes `ocr`** (`on` or `off`): whether scanned pages and images are read when an upload does not say. Needs
+  platform 1.1.0 or later.
+
+### Changed
+
+- **`maxBytes` of a public-media type can be up to 26214400 (25 MiB)**, was 10485760. Needs platform 1.1.0 or later: an older
+  platform refuses a value above 10485760.
+- The comment on a schema's `backfill` setting says that a backfill is charged per record it checks and per record it changes.
+
+### Fixed
+
+- **The README says that a trigger cannot change between a record event and a schedule** (delete the trigger, then apply again), and how
+  to remove an erased user as an owner of shared items.
+- **The README says what happens to the identity record when a user deletes their own account:** it is deleted too, unless they
+  still have access or data in another app context. Needs platform 1.1.0 or later.
+- **The README names who can push onto a script name that no blueprint owns**: its last pusher, where the platform recorded one, or the
+  account's root API key. An account owner's login is not an exception.
+- **The `agentic-sdlc` guide asks `list_schemas` with `recordType`** for a type's lookups. Without it, MCP server
+  1.1.0 returns only the names of the lookups.
+
 ## 1.0.0 — 2026-12-24
 
 ### Breaking changes
